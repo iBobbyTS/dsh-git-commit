@@ -1015,8 +1015,8 @@ function apply(ctx: ClientContext) {
   const panelText = (text: string, className?: string) => h('span', { className, 'data-dgc-panel-text': '' }, text)
 
   function repositoryContent(model: RepositoryModel, floatingPreference: typeof visibility.value, {
-    openSettings, blockCommit = false, resultsOnly = false,
-  }: { openSettings?: () => void; blockCommit?: boolean; resultsOnly?: boolean } = {}) {
+    openSettings, blockCommit = false,
+  }: { openSettings?: () => void; blockCommit?: boolean } = {}) {
     const { problem, notice, skipped, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp } = model
     const data = model.data?.isRepository ? model.data : null
     const actionResult = (
@@ -1075,13 +1075,13 @@ function apply(ctx: ClientContext) {
       )
     }
     return [
-        !resultsOnly ? h(
+        h(
           'div',
           { className: 'dgc-numbers' },
           panelText(`+${data?.additions ?? 0}`, 'dgc-add'),
           panelText(`−${data?.deletions ?? 0}`, 'dgc-del'),
-        ) : null,
-        !resultsOnly ? h(
+        ),
+        h(
           'div',
           { className: 'dgc-line dgc-actions' },
           h(
@@ -1151,8 +1151,8 @@ function apply(ctx: ClientContext) {
               )
             : null,
           openSettings ? settingsButton(openSettings) : null,
-        ) : null,
-        !resultsOnly && problem
+        ),
+        problem
           ? h('div', { className: 'dgc-notice dgc-error' }, panelText(problem))
           : null,
         notice
@@ -1224,18 +1224,18 @@ function apply(ctx: ClientContext) {
             )
           : null,
         skipped ? h('div', { className: 'dgc-subtle', role: 'status' }, panelText(t('nothingToCommit'))) : null,
-        !resultsOnly ? actionResult(pushFeedback.value, 'push', !!feedback) : null,
-        !resultsOnly ? actionResult(
+        actionResult(pushFeedback.value, 'push', !!feedback),
+        actionResult(
           mergeFeedback.value,
           'mergeAndDelete',
           !!feedback || !!pushFeedback.value,
-        ) : null,
+        ),
     ]
   }
 
-  function ChildRepository({ entry, label, workspaceCwd, sessionId, registry, feedbackHovered, floatingPreference, resultsOnly }: {
+  function ChildRepository({ entry, label, workspaceCwd, sessionId, registry, feedbackHovered, floatingPreference }: {
     entry: GitRepositoryEntry; label: string; workspaceCwd: string; sessionId: string; registry: RepositoryRegistry;
-    feedbackHovered: React.MutableRefObject<boolean>; floatingPreference: typeof visibility.value; resultsOnly: boolean
+    feedbackHovered: React.MutableRefObject<boolean>; floatingPreference: typeof visibility.value
   }) {
     const repository = useRepository(entry.root, sessionId, workspaceCwd, feedbackHovered)
     const latest = React.useRef(repository)
@@ -1246,15 +1246,13 @@ function apply(ctx: ClientContext) {
         if (registry.get(entry.root) === latest) registry.delete(entry.root)
       }
     }, [registry, entry.root])
-    // Keep the same batch participant mounted without rendering a repository row at rest.
-    if (resultsOnly && !(repository.feedback || repository.notice || repository.skipped)) return null
     return h('div', { className: 'dgc-repository-row' },
-      !resultsOnly ? h('hr', { className: 'dgc-repository-divider' }) : null,
+      h('hr', { className: 'dgc-repository-divider' }),
       h('section', { className: 'dgc-repository', 'aria-label': entry.relativePath },
         h('div', { className: 'dgc-repository-name', title: entry.relativePath }, panelText(label)),
-        !resultsOnly ? h('div', { className: 'dgc-branch', title: repository.data?.isRepository ? repository.data.branch : undefined },
-          panelText(repository.data?.isRepository ? repository.data.branch : t('loading'))) : null,
-        ...repositoryContent(repository, floatingPreference, { resultsOnly }),
+        h('div', { className: 'dgc-branch', title: repository.data?.isRepository ? repository.data.branch : undefined },
+          panelText(repository.data?.isRepository ? repository.data.branch : t('loading'))),
+        ...repositoryContent(repository, floatingPreference),
       ),
     )
   }
@@ -1318,7 +1316,6 @@ function apply(ctx: ClientContext) {
     const main = useRepository(group?.root ?? cwd, sessionId, group?.root ? workspaceCwd : undefined, feedbackHovered, cwd)
     const data = main.data?.isRepository ? main.data : null
     const hasMain = group ? group.root !== null : !!data
-    const batchOnly = !hasMain && children.length > 0
     const isNonGit = !children.length && (group ? !hasMain : main.data?.isRepository === false)
     const hiddenNonGit = isNonGit && (!floatingPreference.ready || floatingPreference.hide)
     const { feedback, pushFeedback, mergeFeedback } = main
@@ -1410,8 +1407,7 @@ function apply(ctx: ClientContext) {
         if (mounted.current && view.current === epoch) setBatch(null)
       }
     }
-    const [folded, setFolded] = React.useState(false)
-    const collapsed = folded && !batchOnly
+    const [collapsed, setCollapsed] = React.useState(false)
     const position = React.useSyncExternalStore(
       floatingPosition.subscribe,
       floatingPosition.getSnapshot,
@@ -1583,13 +1579,13 @@ function apply(ctx: ClientContext) {
     const fold = (event: React.MouseEvent<HTMLElement>) => {
       resumeFeedback()
       pinUpperRight(event)
-      setFolded(true)
+      setCollapsed(true)
     }
     const compact = collapsed ? h('button', {
       type: 'button', className: 'dgc-collapsed-trigger', title: t('gitCommit'), 'aria-label': t('gitCommit'), ...dragHandlers,
       onClick: () => {
         if (suppressClick.current) { suppressClick.current = false; return }
-        setFolded(false)
+        setCollapsed(false)
       },
     }, actionIcon('git'), isNonGit ? h('span', { className: 'dgc-git-cross', 'aria-hidden': true }, actionIcon('cross')) : null) : null
     const openSettings = () => {
@@ -1618,6 +1614,7 @@ function apply(ctx: ClientContext) {
             disabled: batch === view.current, 'aria-label': t('commitAll'), title: t('commitAll'), onClick: commitAll,
           }, actionIcon(batch === view.current ? 'loading' : 'commit'), t('commitAll')),
           settingsButton(openSettings),
+          hasMain ? null : foldButton,
         ),
         hasMain ? divider() : null,
       ) : null,
@@ -1636,7 +1633,6 @@ function apply(ctx: ClientContext) {
         ...children.map((entry) => h(ChildRepository, {
           key: entry.root, entry, label: nameCounts.get(entry.name) === 1 ? entry.name : entry.relativePath,
           workspaceCwd, sessionId, registry: view.current.registry, feedbackHovered, floatingPreference,
-          resultsOnly: batchOnly,
         })),
       ) : null,
       !collapsed && (groupError || windowNotice) ? h('div', { className: 'dgc-notice dgc-error', role: 'alert' },

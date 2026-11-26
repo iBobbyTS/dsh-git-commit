@@ -1096,7 +1096,7 @@ test('Git workspaces show discovered child rows by default and disambiguate repe
   t.unmount(tab);t.unmount(p);
 });
 
-test('non-Git workspaces show two batch controls and commit only selected child repositories', async () => {
+test('non-Git workspaces show selected repositories and batch commit only those repositories', async () => {
   const cwd = '/example/plain-directory';
   const entries = ['area-a/tool', 'area-b/tool', 'unchecked'].map(relativePath => ({
     root: cwd + '/' + relativePath, relativePath, name: relativePath.split('/').at(-1),
@@ -1107,15 +1107,26 @@ test('non-Git workspaces show two batch controls and commit only selected child 
       : { success: false, status: 'failure', error: 'hook rejected' },
   });
   const panel = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
-  const buttons = dom => readVirtualDom(dom, node => node.type === 'button');
-  const assertBatchButtons = dom => assert.deepEqual(buttons(dom).map(node => node.props['aria-label']), ['Commit all repositories', 'Commit settings']);
+  const button = (dom, label) => readVirtualDom(dom, matchButton(label))[0];
+  const panelRows = dom => readVirtualDom(dom, node => node.type === 'section' && node.props?.className === 'dgc-repository');
+  const paths = dom => panelRows(dom).map(node => node.props['aria-label']);
   const refresh = async () => { await t.settle(); t.render(panel); await t.settle(); return t.render(panel); };
   t.render(panel);
   const initial = await refresh();
-  assertBatchButtons(initial);
-  assert.equal(readVirtualDom(initial, node => node.type === 'section' || node.type === 'hr').length, 0);
-  assert.doesNotMatch(textOf(initial), /Not a git repository|feature|unchecked/);
-  buttons(initial)[1].props.onClick();
+  assert.deepEqual(paths(initial), entries.map(entry => entry.relativePath));
+  assert.equal(readVirtualDom(initial, node => node.props?.className === 'dgc-branch').length, entries.length, 'no main repository branch');
+  assert.doesNotMatch(textOf(initial), /Not a git repository/);
+  for (const row of panelRows(initial)) {
+    assert.match(textOf(row), /feature.*\+268.*−141/);
+    assert.equal(button(row, 'Stage and commit all changes').props.disabled, false);
+  }
+  button(initial, 'Collapse Git commit').props.onClick({ currentTarget: { closest: () => null } });
+  const collapsed = t.render(panel);
+  assert.equal(readVirtualDom(collapsed, node => node.props?.className === 'dgc-repository-list')[0].props.hidden, true);
+  assert.equal(readVirtualDom(collapsed, node => node.props?.className === 'dgc-git-cross').length, 0);
+  button(collapsed, 'Git commit').props.onClick();
+  assert.deepEqual(paths(t.render(panel)), entries.map(entry => entry.relativePath));
+  button(t.render(panel), 'Commit settings').props.onClick();
   assert.equal(t.opened.at(-1), 'gitCommitSettings');
 
   t.render(tab); await t.settle(); t.render(tab);
@@ -1125,19 +1136,21 @@ test('non-Git workspaces show two batch controls and commit only selected child 
   const rows = readVirtualDom(t.render(tab), node => node.type === 'li');
   assert.deepEqual(rows.map(row => textOf(readVirtualDom(row, node => node.type === 'code')[0])), entries.map(entry => entry.relativePath));
   readVirtualDom(rows[2], node => node.type === 'input')[0].props.onChange({ target: { checked: false } });
-  await buttons(await refresh())[0].props.onClick();
+  const selected = await refresh();
+  assert.deepEqual(paths(selected), entries.slice(0, 2).map(entry => entry.relativePath));
+  await button(selected, 'Commit all repositories').props.onClick();
   const requests = t.calls.filter(call => call.method === 'commit').map(call => call.payload);
   assert.deepEqual(requests.map(request => request.cwd), entries.slice(0, 2).map(entry => entry.root));
   assert.ok(requests.every(request => request.workspaceCwd === cwd && request.sessionId === 'two' && request.batch === true));
   const results = t.render(panel);
-  assertBatchButtons(results);
+  assert.deepEqual(paths(results), entries.slice(0, 2).map(entry => entry.relativePath));
   assert.match(textOf(results), /nested result/);
   assert.match(textOf(results), /hook rejected/);
 
   check().props.onChange({ target: { checked: false } });
   assert.equal(await refresh(), null, 'the existing auto-hide rule applies after disabling inclusion');
   check().props.onChange({ target: { checked: true } });
-  assertBatchButtons(await refresh());
+  assert.deepEqual(paths(await refresh()), entries.slice(0, 2).map(entry => entry.relativePath));
   t.unmount(tab); t.unmount(panel);
 });
 

@@ -25,7 +25,7 @@ Requires Node **22.22.1+**. Restart the corresponding DSH Host after installatio
 
 ## Use
 
-Open a conversation in a Git worktree or a directory containing repositories. **Include subrepositories** is on by default in Repository settings, and each discovered repository is checked by default. In a Git worktree, the floating panel shows the main and checked nested repositories with their branches and changed-line counts. In a non-Git directory with checked subrepositories, it offers only **Commit all repositories** and **Settings** as controls. Models share a configurable concurrency limit across repositories (default 4).
+Open a conversation in a Git worktree or a directory containing repositories. **Include subrepositories** is on by default in Repository settings, and each discovered repository is checked by default. The floating panel shows checked subrepositories with their branches, changed-line counts, and commit actions even when the directory itself is not a Git worktree. The main repository appears only when present, and **Commit all repositories** includes all checked subrepositories. Models share a configurable concurrency limit across repositories (default 4).
 
 If changes are already staged, Commit uses only that index. Otherwise it stages all non-ignored worktree changes **before** generating the message; a generation failure leaves them staged for inspection or retry. Git hooks run normally. Commit never pushes automatically. Push and Merge-and-delete are separate user actions; merging switches to the existing local default branch and safely deletes the local source branch. Conflicts are preserved for inspection.
 
