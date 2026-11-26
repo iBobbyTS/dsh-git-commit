@@ -68,7 +68,7 @@ function readVirtualDom(node, predicate, found = []) {
 }
 
 /** Minimal hook scheduler runs the published browser bundle (including effects). */
-function clientHarness({ initial = 'one', failSave = false, initialHide = false, initialShowTokens = false, initialColor = '#f59e0b', branchName = 'main', defaultBranch = 'main', actionResults = {}, initialPosition = null, simulateDom = false, initialGlobalModel = null, initialRepositoryModel = null, dshDefaultModel = null, fakeNow = null, initialLocale = 'en', subrepositories = {}, includeSubrepositories = {}, commitResult = null, statusResponse = null, workspaceResponse = null, catalogModels = [{provider:'mock',model:'m',providerName:'Mock',name:'M'}, {provider:'mock',model:'alt',providerName:'Mock',name:'Alt'}] } = {}) {
+function clientHarness({ initial = 'one', failSave = false, initialHide = false, initialShowTokens = false, initialColor = '#f59e0b', branchName = 'main', defaultBranch = 'main', actionResults = {}, initialPosition = null, simulateDom = false, initialGlobalModel = null, initialRepositoryModel = null, dshDefaultModel = null, fakeNow = null, initialLocale = 'en', subrepositories = {}, includeSubrepositories = {}, commitResult = null, statusResponse = null, legacyStatus = false, workspaceResponse = null, catalogModels = [{provider:'mock',model:'m',providerName:'Mock',name:'M'}, {provider:'mock',model:'alt',providerName:'Mock',name:'Alt'}] } = {}) {
   const sessions = { ids: ['one', 'two'], byId: {
     one: { id: 'one', cwd: '/example/repo-one' },
     two: { id: 'two', cwd: '/example/plain-directory' },
@@ -185,6 +185,8 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
           ? {isRepository:true,root:payload.cwd,branch:branchName,defaultBranch,canMergeAndDelete:!!defaultBranch&&branchName!==defaultBranch&&branchName!=='main',additions:268,deletions:141,stagedFiles:0,untracked:0,binary:0}
           : {isRepository:false,root:null};
         if (statusResponse) value = await statusResponse(payload, value);
+        if (!legacyStatus && value.isRepository && !Object.hasOwn(value, 'hasChanges'))
+          value = { ...value, hasChanges: !!(value.additions || value.deletions || value.stagedFiles || value.untracked || value.binary) };
       }
       else if(method==='settings') value=settingsFor(payload.cwd);
       else if(method==='workspaceRepositories') {
@@ -691,7 +693,10 @@ test('Branch tooltip uses full name, and icon action sizing plus max width are c
   const css=t.styleTags[0].textContent;
   assert.match(css,/\.dgc-card\{[^}]*width:max-content;min-width:102px;max-width:none/);
    assert.match(css,/\.dgc-numbers\{[^}]*width:max-content;max-width:100%/);
-   assert.match(css,/\.dgc-feedback\{[^}]*width:max-content;max-width:none/);
+   assert.match(css,/\.dgc-feedback\{[^}]*display:flex;flex-direction:column/);
+   assert.doesNotMatch(css,/\.dgc-feedback\{[^}]*\bwidth:max-content/);
+   assert.match(css,/\.dgc-countdown-track\{width:100%/);
+   assert.match(css,/\.dgc-countdown-fill\{width:100%/);
    assert.match(css,/\.dgc-result-metrics\{[^}]*white-space:nowrap;width:max-content;max-width:none;overflow:visible;text-overflow:clip/);
   assert.match(css,/\.dgc-actions \.dgc-primary,\.dgc-actions \.dgc-secondary\{[^}]*width:36px;height:36px/);
   assert.match(css,/\.dgc-actions\{[^}]*justify-content:flex-start/);
@@ -1430,6 +1435,38 @@ test('ignore subpaths sits before the inventory and saves add, remove and defaul
   } finally { delayedScan.resolve(staleGroup); t.unmount(settings); t.unmount(panel); }
 });
 
+test('regular commit stays enabled when the previous Host reports line changes without hasChanges', async () => {
+  const t = clientHarness({ legacyStatus: true, statusResponse: (_request, status) => ({ ...status, additions: 154, deletions: 93 }) });
+  const panel = t.mount('shell.overlay');
+  try {
+    t.render(panel); await t.settle(); t.render(panel); await t.settle();
+    const dom = t.render(panel);
+    assert.match(textOf(dom), /main.*\+154.*−93/);
+    const button = readVirtualDom(dom, matchButton('Stage and commit all changes'))[0];
+    assert.equal(button.props.disabled, false, 'positive status must enable Commit even without hasChanges');
+    await button.props.onClick();
+    const commits = t.calls.filter(call => call.method === 'commit');
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].payload.cwd, '/example/repo-one');
+    assert.equal(commits[0].payload.batch, undefined);
+  } finally { t.unmount(panel); }
+});
+
+test('batch commit skips clean previous Host statuses but includes zero-line staged changes', async () => {
+  const cwd = '/example/repo-one';
+  const staged = { root: cwd + '/staged', name: 'staged', relativePath: 'staged' };
+  const t = clientHarness({ legacyStatus: true, subrepositories: { [cwd]: [staged] },
+    statusResponse: ({ cwd: root }, status) => ({ ...status, additions: 0, deletions: 0, stagedFiles: root === staged.root ? 1 : 0 }),
+  });
+  const panel = t.mount('shell.overlay');
+  try {
+    t.render(panel); await t.settle(); t.render(panel); await t.settle();
+    await readVirtualDom(t.render(panel), matchButton('Commit all repositories'))[0].props.onClick();
+    assert.deepEqual(t.calls.filter(call => call.method === 'commit').map(call => call.payload.cwd), [staged.root]);
+    assert.doesNotMatch(textOf(t.render(panel)), /Nothing to commit/);
+  } finally { t.unmount(panel); }
+});
+
 test('the batch button is hidden unless subrepositories are enabled and found', async (t) => {
   const cwd = '/example/repo-one';
   const child = { root: cwd + '/child', relativePath: 'child', name: 'child' };
@@ -1450,7 +1487,58 @@ test('the batch button is hidden unless subrepositories are enabled and found', 
   }
 });
 
-test('commit all starts every root before awaiting another root and reports independent outcomes', async () => {
+test('commit all checks current status before dispatch and starts dirty roots independently', async () => {
+  const cwd = '/example/repo-one';
+  const entries = ['freshly-edited', 'clean', 'slow-status'].map(name => ({ root: cwd + '/' + name, name, relativePath: name }));
+  const [edited, clean, slow] = entries.map(entry => entry.root);
+  const slowStatus = Promise.withResolvers();
+  const cleanStatus = { additions: 0, deletions: 0, hasChanges: false };
+  let batchRead = false;
+  const t = clientHarness({ subrepositories: { [cwd]: entries },
+    statusResponse: ({ cwd: root, workspaceCwd }, previous) => {
+      if (!batchRead || !workspaceCwd) return { ...previous, ...cleanStatus };
+      if (root === slow) return slowStatus.promise.then(() => ({ ...previous, ...cleanStatus }));
+      // The last poll saw a clean repo. The click now sees a zero-line file-mode change.
+      return { ...previous, ...cleanStatus, hasChanges: root === edited };
+    },
+  });
+  const panel = t.mount('shell.overlay');
+  t.render(panel); await t.settle(); t.render(panel); await t.settle();
+  const roots = () => t.calls.filter(call => call.method === 'commit').map(call => call.payload.cwd);
+  batchRead = true;
+  const done = readVirtualDom(t.render(panel), matchButton('Commit all repositories'))[0].props.onClick();
+  try {
+    await t.settle();
+    assert.deepEqual(roots(), [edited], 'clean main and child never invoke commit; slow status does not block a sibling');
+    assert.ok(t.calls.some(call => call.method === 'status' && call.payload.cwd === clean && call.payload.workspaceCwd === cwd));
+  } finally {
+    slowStatus.resolve(); await done; t.unmount(panel);
+  }
+  assert.deepEqual(roots(), [edited]);
+});
+
+test('pending batch preflight never commits into a previous session', async () => {
+  const cwd = '/example/repo-one';
+  const child = { root: cwd + '/child', name: 'child', relativePath: 'child' };
+  const pending = Promise.withResolvers();
+  let preflight = false;
+  const t = clientHarness({ subrepositories: { [cwd]: [child] },
+    statusResponse: ({ workspaceCwd }, value) => preflight && workspaceCwd === cwd
+      ? pending.promise.then(() => value) : value,
+  });
+  const panel = t.mount('shell.overlay');
+  t.render(panel); await t.settle(); t.render(panel); await t.settle();
+  preflight = true;
+  const done = readVirtualDom(t.render(panel), matchButton('Commit all repositories'))[0].props.onClick();
+  try {
+    t.selected.value = 'two';
+    t.render(panel); await t.settle();
+    pending.resolve(); await done;
+    assert.ok(!t.calls.some(call => call.method === 'commit'));
+  } finally { pending.resolve(); await done; t.unmount(panel); }
+});
+
+test('commit all reports independent outcomes and silently handles a repository cleaned after preflight', async () => {
   const cwd='/example/repo-one';
   const entries=['child-a','child-b'].map(name=>({root:cwd+'/'+name,name,relativePath:name}));
   const responses=new Map([cwd,...entries.map(x=>x.root)].map(root=>[root,Promise.withResolvers()]));
@@ -1460,6 +1548,7 @@ test('commit all starts every root before awaiting another root and reports inde
   const dom=t.render(p);
   const batch=readVirtualDom(dom,matchButton('Commit all repositories'))[0];
   const done=batch.props.onClick();
+  await t.settle();
   const commits=t.calls.filter(x=>x.method==='commit');
   assert.deepEqual(commits.map(x=>x.payload.cwd),[cwd,...entries.map(x=>x.root)]);
   assert.ok(commits.every(x=>x.payload.batch===true&&x.payload.workspaceCwd===cwd&&x.payload.sessionId==='one'));
@@ -1473,7 +1562,7 @@ test('commit all starts every root before awaiting another root and reports inde
   responses.get(entries[1].root).resolve({success:false,status:'failure',error:'hook rejected'});
   await done;
   const complete=t.render(p);
-  assert.match(textOf(complete),/Nothing to commit/);
+  assert.doesNotMatch(textOf(complete),/Nothing to commit/);
   const failed=readVirtualDom(complete,n=>n.type==='section'&&n.props['aria-label']==='child-b')[0];
   assert.match(textOf(failed), /hook rejected/);
   assert.ok(!t.calls.some(x=>['push','mergeAndDelete'].includes(x.method)));

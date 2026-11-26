@@ -33,6 +33,12 @@ function sameWorkspace(a: GitWorkspace, b: GitWorkspace, compareInclusion = true
     })
 }
 
+function repositoryHasChanges(status: RepoStatus | null | undefined) {
+  if (!status?.isRepository) return false
+  // A refreshed Client can still be connected to a Host running the previous bundle.
+  return status.hasChanges ?? !!(status.additions || status.deletions || status.stagedFiles || status.untracked || status.binary)
+}
+
 function sameStatus(a: RepoStatus, b: RepoStatus) {
   return Object.entries(a).every(([key, value]) => Object.hasOwn(b, key) && Reflect.get(b, key) === value) &&
     Object.keys(a).length === Object.keys(b).length
@@ -133,7 +139,6 @@ const translations = {
     invalidRetryCount: '请输入大于或等于 0 的整数',
     invalidConcurrency: '请输入大于或等于 1 的整数',
     operationBusy: '另一个 Git 操作正在进行',
-    nothingToCommit: '没有可提交的更改',
     completed: '提交完成',
     committed: '已提交 {hash}',
     countdown: '提交提示倒计时',
@@ -203,7 +208,6 @@ const translations = {
     invalidRetryCount: 'Enter a whole number of at least 0',
     invalidConcurrency: 'Enter a whole number of at least 1',
     operationBusy: 'Another Git operation is in progress',
-    nothingToCommit: 'Nothing to commit',
     completed: 'Commit completed',
     committed: 'Committed {hash}',
     countdown: 'Commit notification countdown',
@@ -273,7 +277,8 @@ const CSS = `
       .dgc-icon-button.dgc-batch{flex:none;padding:0 8px;gap:6px}
       .dgc-path-list{margin:0;padding-inline-start:18px;list-style:none}
       .dgc-feedback-divider{width:100%;border:0;border-top:1px solid var(--dsw-alias-border-l2);margin:0 0 8px}
-      .dgc-action-feedback{max-width:320px;white-space:pre-wrap;overflow-wrap:anywhere}
+      .dgc-action-feedback>.dgc-result-subject,.dgc-action-feedback>.dgc-notice{max-width:320px;overflow-wrap:anywhere}
+      .dgc-action-feedback>.dgc-notice{white-space:pre-wrap}
       .dgc-fold{display:inline-flex;align-items:center;justify-content:center;margin-left:auto;width:24px;height:24px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:6px;cursor:pointer;flex-shrink:0;padding:0}
       .dgc-fold:hover{background:rgba(128,136,150,.15);color:var(--dsw-alias-label-primary)}
       .dgc-fold svg{width:16px;height:16px}
@@ -327,7 +332,7 @@ const CSS = `
       .dgc-countdown-color{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px}
       .dgc-countdown-color input{width:42px;height:30px;padding:2px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-base);cursor:pointer}
       .dgc-countdown-color input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
-      .dgc-feedback{display:flex;flex-direction:column;gap:4px;min-width:0;width:max-content;max-width:none;box-sizing:border-box}
+      .dgc-feedback{display:flex;flex-direction:column;gap:4px;min-width:0;box-sizing:border-box}
       .dgc-result-head{font:600 10.5px/1.4 ui-monospace,Menlo,monospace;letter-spacing:-.15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .dgc-result-subject{font:12px/1.4 var(--dsh-font-family-text,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .dgc-result-subject-wrap{white-space:normal;overflow:visible;text-overflow:clip}
@@ -784,7 +789,6 @@ function apply(ctx: ClientContext) {
     const activeCommitId = React.useRef<number | null>(null)
     const lastObservedCommitId = React.useRef<number | null>(null)
     const [notice, setNotice] = React.useState<TextError>('')
-    const [skipped, setSkipped] = React.useState(false)
     const [feedback, setFeedback] = React.useState<CommitFeedback | null>(null)
     const feedbackSequence = React.useRef(0)
     const identity = JSON.stringify([sessionId, workspaceIdentity, cwd])
@@ -804,20 +808,20 @@ function apply(ctx: ClientContext) {
       statusPolicy !== latestScope.current.statusPolicy)
       latestScope.current = { request: scope, statusPolicy }
     const statusRead = React.useRef(0)
-    const readStatus = async (readScope = latestScope.current) => {
+    const readStatus = async (readScope = latestScope.current, forBatch = false) => {
       const epoch = viewEpoch.current
       const id = ++statusRead.current
-      const current = () => epoch.active && viewEpoch.current === epoch &&
-        readScope === latestScope.current && id === statusRead.current
+      const inScope = () => epoch.active && viewEpoch.current === epoch && readScope === latestScope.current
       try {
         const status = await rpc('status', readScope.request)
-        if (!current()) return null
+        if (!inScope()) return null
+        if (id !== statusRead.current) return forBatch ? { status } : null
         if (cwd) setStatusEntry((entry) => entry?.cwd === cwd && sameStatus(entry.data, status)
           ? entry : { cwd, data: status })
         setProblem('')
         return { status }
       } catch (error) {
-        if (!current()) return null
+        if (!inScope() || id !== statusRead.current) return null
         setProblem(errorMessage(error))
         return { status: null }
       }
@@ -825,7 +829,7 @@ function apply(ctx: ClientContext) {
     const showCommitResult = (result: GitCommitResult, id: number | null) => {
       if (id != null && handledCommitId.current === id) return
       if (id != null) handledCommitId.current = id
-      if (result.status === 'skipped') { setSkipped(true); return }
+      if (result.status === 'skipped') return // The repository became clean after preflight.
       if (result.success) {
         setPushReady(true)
         setFeedback({
@@ -926,7 +930,6 @@ function apply(ctx: ClientContext) {
       }
       setStatusEntry(null)
       setNotice('')
-      setSkipped(false)
       setFeedback(null)
       setProblem('')
       void tick()
@@ -980,25 +983,24 @@ function apply(ctx: ClientContext) {
           : current,
       )
     }
-    const hasChanges =
-      data?.isRepository === true &&
-      (data.additions ||
-        data.deletions ||
-        data.untracked ||
-        data.binary ||
-        data.stagedFiles)
+    const hasChanges = repositoryHasChanges(data)
     const onCommit = async (batch = false) => {
-      if (!cwd || (batch && actionLock.current === 'commit')) return
-      if (!batch && (working || actionLock.current || !hasChanges)) return
-      if (batch && actionLock.current) {
-        setNotice({ key: 'commitFailed', reason: t('operationBusy') })
-        return
-      }
+      if (!cwd || !viewEpoch.current.active) return
       const epoch = viewEpoch.current
+      if (batch) {
+        // Recheck each repository independently: the last poll may precede a user edit.
+        const readScope = latestScope.current
+        const status = (await readStatus(readScope, true))?.status
+        if (!epoch.active || viewEpoch.current !== epoch || latestScope.current !== readScope ||
+          !repositoryHasChanges(status) || actionLock.current === 'commit') return
+        if (actionLock.current) {
+          setNotice({ key: 'commitFailed', reason: t('operationBusy') })
+          return
+        }
+      } else if (working || actionLock.current || !hasChanges) return
       actionLock.current = 'commit'
       setWorking(true)
       setNotice('')
-      setSkipped(false)
       setFeedback(null)
       try {
         const result = await rpc('commit', { ...scope, sessionId, ...(batch ? { batch: true } : {}) })
@@ -1039,7 +1041,7 @@ function apply(ctx: ClientContext) {
         }
       }
     }
-    return { data, problem, notice, skipped, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp, pauseFeedback, resumeFeedback }
+    return { data, problem, notice, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp, pauseFeedback, resumeFeedback }
   }
 
   type RepositoryModel = ReturnType<typeof useRepository>
@@ -1056,7 +1058,7 @@ function apply(ctx: ClientContext) {
   function repositoryContent(model: RepositoryModel, floatingPreference: typeof visibility.value, {
     openSettings, blockCommit = false,
   }: { openSettings?: () => void; blockCommit?: boolean } = {}) {
-    const { problem, notice, skipped, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp } = model
+    const { problem, notice, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp } = model
     const data = model.data?.isRepository ? model.data : null
     const actionResult = (
       entry: ActionFeedback | null,
@@ -1262,7 +1264,6 @@ function apply(ctx: ClientContext) {
               ),
             )
           : null,
-        skipped ? h('div', { className: 'dgc-subtle', role: 'status' }, panelText(t('nothingToCommit'))) : null,
         actionResult(pushFeedback.value, 'push', !!feedback),
         actionResult(
           mergeFeedback.value,

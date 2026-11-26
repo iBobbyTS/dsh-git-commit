@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git, repoRoot, visibleStatus, plannedMode, preparedSnapshot, commitPrepared, parseNumstat } from '../lib/core/git.js';
@@ -56,6 +56,24 @@ test('no staged entries means all tracked and untracked changes are committed', 
   assert.equal((await git(root,['status','--porcelain'])).trim(),'');
   assert.equal((await git(root,['show','HEAD:new.txt'])), 'new\nfile\n');
   service.close();
+}));
+
+test('status detects committable changes independently of line counts', async()=>fixture(async root=>{
+  const status=()=>visibleStatus(root);
+  assert.equal((await status()).hasChanges,false);
+  await git(root,['config','core.fileMode','true']);
+  await chmod(join(root,'a.txt'),0o755);
+  const modeOnly=await status();
+  assert.equal(modeOnly.additions+modeOnly.deletions,0);
+  assert.equal(modeOnly.hasChanges,true);
+  await chmod(join(root,'a.txt'),0o644);
+  assert.equal((await status()).hasChanges,false);
+  await writeFile(join(root,'empty.txt'),'');
+  assert.equal((await status()).hasChanges,true);
+  const excluded=[':(exclude,literal)empty.txt'];
+  assert.equal((await visibleStatus(root,excluded)).hasChanges,false);
+  await git(root,['add','empty.txt']);
+  assert.equal((await visibleStatus(root,excluded)).hasChanges,true,'staged entries remain authoritative');
 }));
 
 test('no staged changes are staged before model generation and survive a failed generation', async()=>fixture(async root=>{

@@ -69,6 +69,7 @@ export declare class GitCommitService {
         head: string;
         defaultBranch: string | null;
         canMergeAndDelete: boolean;
+        hasChanges: boolean;
         additions: number;
         deletions: number;
         binary: number;

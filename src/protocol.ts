@@ -136,6 +136,8 @@ export interface GitCommitApi {
         head: string
         defaultBranch: string | null
         canMergeAndDelete: boolean
+        /** Absent on Hosts running the previous plugin bundle. */
+        hasChanges?: boolean
         additions: number
         deletions: number
         binary: number

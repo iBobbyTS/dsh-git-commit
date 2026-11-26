@@ -134,27 +134,22 @@ export async function visibleStatus(cwd: string, exclude: string[] = []) {
   const root = await repoRoot(cwd)
   const paths = exclude.length ? ['--', '.', ...exclude] : []
   const head = await headSha(root)
-  let tracked
+  let trackedDiff: string
   if (head === EMPTY) {
     const [staged, unstaged] = await Promise.all([
       git(root, ['diff', '--cached', '--numstat', '-z']),
       git(root, ['diff', '--numstat', '-z', ...paths]),
     ])
-    const a = parseNumstat(staged),
-      b = parseNumstat(unstaged)
-    tracked = {
-      additions: a.additions + b.additions,
-      deletions: a.deletions + b.deletions,
-      binary: a.binary + b.binary,
-    }
+    trackedDiff = staged + unstaged
   } else {
-    tracked = parseNumstat(await git(root, ['diff', 'HEAD', '--numstat', '-z', ...paths]))
+    trackedDiff = await git(root, ['diff', 'HEAD', '--numstat', '-z', ...paths])
   }
   // Explicitly staged paths remain part of a staged-only commit, even if normally excluded.
   if (paths.length && head !== EMPTY) {
     const staged = await git(root, ['diff', '--cached', '--numstat', '-z'])
-    if (staged) tracked = parseNumstat(staged)
+    if (staged) trackedDiff = staged
   }
+  const tracked = parseNumstat(trackedDiff)
   const untracked = await untrackedStats(root, paths)
   const staged = (await git(root, ['diff', '--cached', '--name-only', '-z']))
     .split('\0')
@@ -173,6 +168,8 @@ export async function visibleStatus(cwd: string, exclude: string[] = []) {
     defaultBranch: target,
     canMergeAndDelete:
       attached && !!target && branch !== target && branch !== 'main',
+    // A file-mode change or an empty file can be committable with zero changed lines.
+    hasChanges: !!(trackedDiff || untracked.untracked || staged),
     additions: tracked.additions + untracked.additions,
     deletions: tracked.deletions,
     binary: tracked.binary,

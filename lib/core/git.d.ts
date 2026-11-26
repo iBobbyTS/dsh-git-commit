@@ -22,6 +22,7 @@ export declare function visibleStatus(cwd: string, exclude?: string[]): Promise<
     head: string;
     defaultBranch: string | null;
     canMergeAndDelete: boolean;
+    hasChanges: boolean;
     additions: number;
     deletions: number;
     binary: number;
