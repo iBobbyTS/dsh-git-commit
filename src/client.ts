@@ -5,12 +5,31 @@ import type {
   GitCommitSettings,
   GitActionResult,
   GitCommitLlmMetrics,
+  GitWorkspace,
+  GitRepositoryEntry,
 } from './protocol.js'
+import { DEFAULT_MODEL_CONCURRENCY, DEFAULT_RETRY_COUNT, modelConcurrencyKey } from './protocol.js'
 type Stop = () => void
 type TextError = string | { key: string; reason?: string }
 type Translator = (key: string, params?: object) => string
 type Position = { right: number; top: number | null; bottom?: number }
 type RepoStatus = Awaited<ReturnType<GitCommitApi['status']>>
+type WorkspaceSelection = Pick<GitCommitSettings, 'includeSubrepositories' | 'excludedSubrepositoryPaths'>
+type WorkspaceUpdate = { cwd: string } & ({ selection: WorkspaceSelection } | { preview: GitWorkspace })
+
+function sameWorkspace(a: GitWorkspace, b: GitWorkspace, compareInclusion = true) {
+  return a.directory === b.directory && a.root === b.root && a.scanError === b.scanError &&
+    (!compareInclusion || a.includeSubrepositories === b.includeSubrepositories) &&
+    a.children.length === b.children.length && a.children.every((child, i) => {
+      const other = b.children[i]
+      return child.root === other.root && child.relativePath === other.relativePath && child.name === other.name
+    })
+}
+
+function sameStatus(a: RepoStatus, b: RepoStatus) {
+  return Object.entries(a).every(([key, value]) => Object.hasOwn(b, key) && Reflect.get(b, key) === value) &&
+    Object.keys(a).length === Object.keys(b).length
+}
 type ModelSelection = { provider: string; model: string }
 type Catalog = Awaited<ReturnType<GitCommitApi['models']>>
 type TimerState = {
@@ -88,6 +107,17 @@ const translations = {
     stagedOnly: '仅提交已暂存的更改',
     stageAll: '暂存并提交所有更改',
     commitSettings: '提交设置',
+    commitAll: '提交所有',
+    includeSubrepositories: '包含子仓库',
+    subrepositories: '子仓库相对路径',
+    noSubrepositories: '没有发现子仓库',
+    scanFailed: '未能完整扫描子仓库：{reason}',
+    modelConcurrency: '并发数',
+    retryCount: '重试次数',
+    invalidRetryCount: '请输入大于或等于 0 的整数',
+    invalidConcurrency: '请输入大于或等于 1 的整数',
+    operationBusy: '另一个 Git 操作正在进行',
+    nothingToCommit: '没有可提交的更改',
     completed: '提交完成',
     committed: '已提交 {hash}',
     countdown: '提交提示倒计时',
@@ -138,6 +168,17 @@ const translations = {
     stagedOnly: 'Commit staged changes only',
     stageAll: 'Stage and commit all changes',
     commitSettings: 'Commit settings',
+    commitAll: 'Commit all repositories',
+    includeSubrepositories: 'Include subrepositories',
+    subrepositories: 'Relative subrepository paths',
+    noSubrepositories: 'No subrepositories found',
+    scanFailed: 'Could not complete the subrepository scan: {reason}',
+    modelConcurrency: 'Concurrency',
+    retryCount: 'Retry count',
+    invalidRetryCount: 'Enter a whole number of at least 0',
+    invalidConcurrency: 'Enter a whole number of at least 1',
+    operationBusy: 'Another Git operation is in progress',
+    nothingToCommit: 'Nothing to commit',
     completed: 'Commit completed',
     committed: 'Committed {hash}',
     countdown: 'Commit notification countdown',
@@ -196,6 +237,13 @@ const CSS = `
       .dgc-icon-button svg{width:19px;height:19px;display:block;flex-shrink:0}
       .dgc-actions .dgc-primary,.dgc-actions .dgc-secondary{width:36px;height:36px;min-width:36px;flex:0 0 36px;padding:0}
       .dgc-actions .dgc-merge-delete{width:56px;min-width:56px;flex:0 0 56px;gap:3px}
+      .dgc-card-multi{max-height:min(75vh, calc(100dvh - 12px));overflow:auto}
+      .dgc-repository,.dgc-repository-row,.dgc-repository-list,.dgc-batch-bar{display:flex;flex-direction:column;gap:8px;min-width:0}
+      .dgc-repository-list[hidden]{display:none}
+      .dgc-repository-name{font-weight:600;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dgc-repository-divider{width:100%;border:0;border-top:1px solid var(--dsw-alias-border-l2);margin:0}
+      .dgc-icon-button.dgc-batch{flex:none;padding:0 8px;gap:6px}
+      .dgc-path-list{margin:0;padding-inline-start:18px;list-style:none}
       .dgc-feedback-divider{width:100%;border:0;border-top:1px solid var(--dsw-alias-border-l2);margin:0 0 8px}
       .dgc-action-feedback{max-width:320px;white-space:pre-wrap;overflow-wrap:anywhere}
       .dgc-fold{display:inline-flex;align-items:center;justify-content:center;margin-left:auto;width:24px;height:24px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:6px;cursor:pointer;flex-shrink:0;padding:0}
@@ -213,6 +261,7 @@ const CSS = `
       .dgc-git-cross svg{width:12px;height:12px;stroke-width:2.8}
       /* DSH expresses the resolved theme on body, not [data-theme] or the OS media query. */
       body[data-ds-dark-theme] .dgc-card{background:#2b3038;border-color:#48505b;box-shadow:0 12px 32px rgba(0,0,0,.48),0 2px 8px rgba(0,0,0,.23)}
+      body[data-ds-dark-theme] .dgc-card .dgc-repository-divider{border-top-color:#596271}
       body[data-ds-dark-theme] .dgc-root{color:#f4f6f9}
       body[data-ds-dark-theme] .dgc-grip{color:#b6bdc8}
       body[data-ds-dark-theme] .dgc-primary{background:#101216;color:#f5f7fa;border-color:#414852}
@@ -223,7 +272,7 @@ const CSS = `
       body[data-ds-dark-theme] .dgc-no-repo{color:#f4f6f9}
       .dgc-notice{font-size:11px;line-height:1.45;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}.dgc-error{color:var(--dsw-alias-state-error-primary)}
       .dgc-settings{padding:16px;height:100%;box-sizing:border-box;overflow:auto;display:flex;flex-direction:column;gap:13px;color:var(--dsw-alias-label-primary)}.dgc-settings h3{font-size:15px;margin:0 0 4px}
-      .dgc-field{display:flex;flex-direction:column;gap:6px;font-size:12px}.dgc-field textarea,.dgc-field select{width:100%;box-sizing:border-box;min-height:34px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:7px;color:var(--dsw-alias-label-primary);padding:8px;font:inherit}.dgc-field textarea{min-height:92px;resize:vertical}
+      .dgc-field{display:flex;flex-direction:column;gap:6px;font-size:12px}.dgc-field textarea,.dgc-field select,.dgc-field input[type=number]{width:100%;box-sizing:border-box;min-height:34px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:7px;color:var(--dsw-alias-label-primary);padding:8px;font:inherit}.dgc-field textarea{min-height:92px;resize:vertical}
       .dgc-check{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px}.dgc-check input{accent-color:var(--dsw-alias-brand-primary)}.dgc-subtle{color:var(--dsw-alias-label-secondary);font-size:11px;overflow-wrap:anywhere}
       .dgc-settings-divider{width:100%;border:0;border-top:1px solid var(--dsw-alias-border-l2);margin:2px 0}
       .dgc-repo-path{display:block;font:11px ui-monospace,Menlo,monospace;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;word-break:break-all}
@@ -329,6 +378,13 @@ function createAutoSaver(
   let pending: Record<string, unknown> = {}
   let timer: ReturnType<typeof setTimeout> | null = null
   let active: Promise<void> | null = null
+  const merge = (earlier: Record<string, unknown>, later: Record<string, unknown>) => {
+    const merged = { ...earlier, ...later }
+    for (const key of ['modelConcurrency', 'subrepositorySelection']) {
+      if (earlier[key] && later[key]) merged[key] = { ...Object(earlier[key]), ...Object(later[key]) }
+    }
+    return merged
+  }
   const flush = () => {
     if (timer !== null) {
       clearTimeout(timer)
@@ -344,7 +400,7 @@ function createAutoSaver(
           onError('')
         } catch (error) {
           // Keep unsaved edits, preserving newer values on conflicting fields.
-          pending = { ...patch, ...pending }
+          pending = merge(patch, pending)
           onError({ key: 'saveFailed', reason: errorMessage(error) })
           break
         }
@@ -355,7 +411,7 @@ function createAutoSaver(
     return active
   }
   const update = (key: string, value: unknown, immediate = false) => {
-    pending[key] = value
+    pending = merge(pending, { [key]: value })
     if (timer !== null) clearTimeout(timer)
     if (immediate) {
       void flush()
@@ -591,6 +647,10 @@ function apply(ctx: ClientContext) {
     if (!result.ok) throw new Error(failureText(result, t))
     return result.value as Awaited<ReturnType<GitCommitApi[K]>>
   }
+  const workspaceUpdates = new Set<(update: WorkspaceUpdate) => void>()
+  const publishWorkspaceUpdate = (update: WorkspaceUpdate) => {
+    for (const listener of workspaceUpdates) listener(update)
+  }
   /** Serialize position saves from dragging, resize correction, and the reset button. */
   const persistPosition = (
     position: Position,
@@ -670,6 +730,525 @@ function apply(ctx: ClientContext) {
       },
     }
   }
+  function useRepository(
+    cwd: string | undefined, sessionId: string | undefined, workspaceCwd: string | undefined,
+    feedbackHovered: React.MutableRefObject<boolean>, workspaceIdentity = workspaceCwd,
+  ) {
+    const [statusEntry, setStatusEntry] = React.useState<{
+      cwd: string
+      data: RepoStatus
+    } | null>(null)
+    // Index status by cwd to avoid showing the previous Session's repository while switching.
+    const data =
+      statusEntry != null && statusEntry.cwd === cwd ? statusEntry.data : null
+    const [problem, setProblem] = React.useState('')
+    const [working, setWorking] = React.useState(false)
+    const handledCommitId = React.useRef<number | null>(null)
+    const activeCommitId = React.useRef<number | null>(null)
+    const lastObservedCommitId = React.useRef<number | null>(null)
+    const [notice, setNotice] = React.useState<TextError>('')
+    const [skipped, setSkipped] = React.useState(false)
+    const [feedback, setFeedback] = React.useState<CommitFeedback | null>(null)
+    const feedbackSequence = React.useRef(0)
+    const identity = JSON.stringify([sessionId, workspaceIdentity, cwd])
+    const pushFeedback = useActionFeedback(identity, feedbackHovered)
+    const mergeFeedback = useActionFeedback(identity, feedbackHovered)
+    const [pushReady, setPushReady] = React.useState(false)
+    const [actionWorking, setActionWorking] = React.useState<
+      'push' | 'mergeAndDelete' | null
+    >(null)
+    const actionLock = React.useRef<string | null>(null)
+    const viewEpoch = React.useRef({ cwd, sessionId, workspaceIdentity, active: true })
+    if (viewEpoch.current.cwd !== cwd || viewEpoch.current.sessionId !== sessionId || viewEpoch.current.workspaceIdentity !== workspaceIdentity)
+      viewEpoch.current = { cwd, sessionId, workspaceIdentity, active: true }
+    const scope = { cwd, ...(workspaceCwd ? { workspaceCwd } : {}) }
+    const latestScope = React.useRef(scope)
+    latestScope.current = scope
+    const setStatus = (status: RepoStatus) => {
+      if (cwd) setStatusEntry((current) => current?.cwd === cwd && sameStatus(current.data, status)
+        ? current : { cwd, data: status })
+    }
+    const scopeIsCurrent = (request: typeof scope) => request.cwd === latestScope.current.cwd &&
+      request.workspaceCwd === latestScope.current.workspaceCwd
+    const showCommitResult = (result: GitCommitResult, id: number | null) => {
+      if (id != null && handledCommitId.current === id) return
+      if (id != null) handledCommitId.current = id
+      if (result.status === 'skipped') { setSkipped(true); return }
+      if (result.success) {
+        setPushReady(true)
+        setFeedback({
+          id: ++feedbackSequence.current,
+          hash: result.hash,
+          additions: result.additions,
+          deletions: result.deletions,
+          subject: String(result.message ?? '')
+            .split(/\r?\n/, 1)[0]
+            .trim(),
+          llm: result.llm ?? null,
+          paused: feedbackHovered.current,
+          remainingMs: 10000,
+          expiresAt: Date.now() + 10000,
+        })
+      } else setNotice({ key: 'commitFailed', reason: result.error })
+    }
+    React.useEffect(() => {
+      const epoch = viewEpoch.current
+      epoch.active = true
+      handledCommitId.current = null
+      activeCommitId.current = null
+      lastObservedCommitId.current = null
+      setWorking(false)
+      setPushReady(false)
+      setActionWorking(null)
+      actionLock.current = null
+      if (!cwd) {
+        setStatusEntry(null)
+        setProblem('')
+        return
+      }
+      let cancelled = false,
+        previousToken: number | null | undefined = undefined,
+        lastFull = 0,
+        reading = false,
+        notRepo = false
+      const refresh = async () => {
+        if (reading) return
+        reading = true
+        const request = latestScope.current
+        try {
+          const status = await rpc('status', request)
+          if (!cancelled && scopeIsCurrent(request)) {
+            notRepo = status.isRepository === false
+            setStatus(status)
+            setProblem('')
+          }
+        } catch (error) {
+          if (!cancelled && scopeIsCurrent(request)) {
+            setStatusEntry(null)
+            setProblem(errorMessage(error))
+          }
+        } finally {
+          reading = false
+          lastFull = Date.now()
+        }
+      }
+      const tick = async () => {
+        if (cancelled) return
+        // Without a Git repository no need to launch Git every 900ms.
+        // A 30s probe also detects a later `git init` in the same directory.
+        if (notRepo) {
+          if (Date.now() - lastFull >= 30000) await refresh()
+          return
+        }
+        try {
+          const { token, commitState } = await rpc('changeToken', { cwd })
+          if (cancelled) return
+          if (commitState) {
+            if (lastObservedCommitId.current === null)
+              lastObservedCommitId.current = commitState.id
+            const isNewResult = commitState.id > lastObservedCommitId.current
+            if (commitState.working) {
+              activeCommitId.current = commitState.id
+              setWorking(true)
+            } else {
+              if (actionLock.current !== 'commit') setWorking(false)
+              if (
+                commitState.result &&
+                (activeCommitId.current === commitState.id || isNewResult)
+              ) {
+                showCommitResult(commitState.result, commitState.id)
+                activeCommitId.current = null
+              }
+            }
+            lastObservedCommitId.current = Math.max(
+              lastObservedCommitId.current,
+              commitState.id,
+            )
+          } else if (actionLock.current !== 'commit') setWorking(false)
+          if (previousToken !== token || Date.now() - lastFull > 30000) {
+            previousToken = token
+            await refresh()
+          }
+        } catch {
+          if (Date.now() - lastFull > 5000) await refresh()
+        }
+      }
+      setStatusEntry(null)
+      setNotice('')
+      setSkipped(false)
+      setFeedback(null)
+      setProblem('')
+      void tick()
+      const interval = setInterval(() => {
+        void tick()
+      }, 900)
+      return () => {
+        epoch.active = false
+        cancelled = true
+        clearInterval(interval)
+      }
+    }, [cwd, sessionId, workspaceIdentity])
+    React.useEffect(() => {
+      if (!feedback || feedback.paused) return
+      // Paused notices have no active dismissal timer. Resuming schedules
+      // exactly the remaining time, with cleanup guarding replacement.
+      const remaining = Math.max(0, feedback.expiresAt - Date.now())
+      if (remaining === 0) {
+        setFeedback((current) => (current === feedback ? null : current))
+        return
+      }
+      const timer = setTimeout(
+        () => setFeedback((current) => (current === feedback ? null : current)),
+        remaining,
+      )
+      return () => clearTimeout(timer)
+    }, [feedback])
+    const pauseFeedback = () => {
+      pushFeedback.pause()
+      mergeFeedback.pause()
+      setFeedback((current) =>
+        current && !current.paused
+          ? {
+              ...current,
+              paused: true,
+              remainingMs: Math.max(0, current.expiresAt - Date.now()),
+            }
+          : current,
+      )
+    }
+    const resumeFeedback = () => {
+      pushFeedback.resume()
+      mergeFeedback.resume()
+      setFeedback((current) =>
+        current && current.paused
+          ? {
+              ...current,
+              paused: false,
+              expiresAt: Date.now() + current.remainingMs,
+            }
+          : current,
+      )
+    }
+    const hasChanges =
+      data?.isRepository === true &&
+      (data.additions ||
+        data.deletions ||
+        data.untracked ||
+        data.binary ||
+        data.stagedFiles)
+    const onCommit = async (batch = false) => {
+      if (!cwd || (batch && actionLock.current === 'commit')) return
+      if (!batch && (working || actionLock.current || !hasChanges)) return
+      if (batch && actionLock.current) {
+        setNotice({ key: 'commitFailed', reason: t('operationBusy') })
+        return
+      }
+      const epoch = viewEpoch.current
+      actionLock.current = 'commit'
+      setWorking(true)
+      setNotice('')
+      setSkipped(false)
+      setFeedback(null)
+      try {
+        const result = await rpc('commit', { ...scope, sessionId, ...(batch ? { batch: true } : {}) })
+        if (viewEpoch.current !== epoch || !epoch.active) return
+        showCommitResult(result, activeCommitId.current)
+        const request = latestScope.current
+        try {
+          const status = await rpc('status', request)
+          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setStatus(status)
+        } catch (error) {
+          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setProblem(errorMessage(error))
+        }
+      } catch (error) {
+        if (viewEpoch.current === epoch && epoch.active)
+          setNotice({ key: 'commitFailed', reason: errorMessage(error) })
+      } finally {
+        if (viewEpoch.current === epoch && epoch.active) {
+          setWorking(false)
+          actionLock.current = null
+        }
+      }
+    }
+    const onFollowUp = async (kind: 'push' | 'mergeAndDelete') => {
+      if (!cwd || working || actionLock.current || data?.isRepository !== true) return
+      const epoch = viewEpoch.current
+      const targetFeedback = kind === 'push' ? pushFeedback : mergeFeedback
+      actionLock.current = kind
+      setActionWorking(kind)
+      try {
+        const result = await rpc(kind, scope)
+        if (viewEpoch.current !== epoch || !epoch.active) return
+        targetFeedback.show(result)
+        if (kind === 'mergeAndDelete' && result.merged) setPushReady(true)
+        // A status refresh failure must not turn a successful Git operation
+        // into failure or replace its independent result notification.
+        const request = latestScope.current
+        try {
+          const status = await rpc('status', request)
+          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setStatus(status)
+        } catch (error) {
+          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setProblem(errorMessage(error))
+        }
+      } catch (error) {
+        if (viewEpoch.current === epoch && epoch.active)
+          targetFeedback.show({ success: false, error: errorMessage(error) })
+      } finally {
+        if (viewEpoch.current === epoch && epoch.active) {
+          actionLock.current = null
+          setActionWorking(null)
+        }
+      }
+    }
+    return { data, problem, notice, skipped, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp, pauseFeedback, resumeFeedback }
+  }
+
+  type RepositoryModel = ReturnType<typeof useRepository>
+  type RepositoryRegistry = Map<string, React.MutableRefObject<RepositoryModel>>
+
+  const settingsButton = (onClick: () => void) => h('button', {
+    type: 'button', className: 'dgc-button dgc-icon-button dgc-secondary',
+    title: t('commitSettings'), 'aria-label': t('commitSettings'), onClick,
+  }, actionIcon('settings'))
+
+  function repositoryContent(model: RepositoryModel, floatingPreference: typeof visibility.value, openSettings?: () => void, blockCommit = false) {
+    const { problem, notice, skipped, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp } = model
+    const data = model.data?.isRepository ? model.data : null
+    const actionResult = (
+      entry: ActionFeedback | null,
+      kind: string,
+      hasPrevious: boolean,
+    ) => {
+      if (!entry) return null
+      const message = entry.success
+        ? kind === 'push'
+          ? t(entry.upToDate ? 'pushUpToDate' : 'pushed')
+          : t('mergedAndDeleted', entry)
+        : t(kind === 'push' ? 'pushFailed' : 'mergeFailed', {
+            reason: entry.error,
+          })
+      return h(
+        'div',
+        { key: `${kind}-${entry.id}` },
+        hasPrevious ? h('hr', { className: 'dgc-feedback-divider' }) : null,
+        h(
+          'div',
+          {
+            className: 'dgc-action-feedback',
+            role: entry.success ? 'status' : 'alert',
+          },
+          h(
+            'div',
+            {
+              className: entry.success
+                ? `dgc-result-subject${kind === 'mergeAndDelete' ? ' dgc-result-subject-wrap' : ''}`
+                : 'dgc-notice dgc-error',
+              title: message,
+            },
+            message,
+          ),
+          h(
+            'div',
+            {
+              className: 'dgc-countdown-track',
+              role: 'progressbar',
+              'aria-label': t(
+                kind === 'push' ? 'pushCountdown' : 'mergeCountdown',
+              ),
+              'aria-valuemin': 0,
+              'aria-valuemax': 10,
+            },
+            h('div', {
+              className: 'dgc-countdown-fill',
+              style: {
+                backgroundColor: floatingPreference.countdownColor,
+                animationPlayState: entry.paused ? 'paused' : 'running',
+              },
+            }),
+          ),
+        ),
+      )
+    }
+    return [
+        h(
+          'div',
+          { className: 'dgc-numbers' },
+          h('span', { className: 'dgc-add' }, `+${data?.additions ?? 0}`),
+          h('span', { className: 'dgc-del' }, `−${data?.deletions ?? 0}`),
+        ),
+        h(
+          'div',
+          { className: 'dgc-line dgc-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dgc-button dgc-icon-button dgc-primary',
+              disabled: blockCommit || working || !!actionWorking || !hasChanges,
+              onClick: () => onCommit(),
+              title: working
+                ? t('committingTitle')
+                : data?.stagedFiles
+                  ? t('stagedOnly')
+                  : t('stageAll'),
+              'aria-label': working
+                ? t('committing')
+                : data?.stagedFiles
+                  ? t('stagedOnly')
+                  : t('stageAll'),
+            },
+            actionIcon(working ? 'loading' : 'commit'),
+          ),
+          pushReady
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dgc-button dgc-icon-button dgc-secondary',
+                  disabled: working || !!actionWorking,
+                  title: t(actionWorking === 'push' ? 'pushing' : 'push'),
+                  'aria-label': t(
+                    actionWorking === 'push' ? 'pushing' : 'push',
+                  ),
+                  onClick: () => onFollowUp('push'),
+                },
+                actionIcon(actionWorking === 'push' ? 'loading' : 'push'),
+              )
+            : null,
+          data?.canMergeAndDelete
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className:
+                    'dgc-button dgc-icon-button dgc-secondary dgc-merge-delete',
+                  disabled: working || !!actionWorking,
+                  title: t(
+                    actionWorking === 'mergeAndDelete'
+                      ? 'merging'
+                      : 'mergeAndDelete',
+                  ),
+                  'aria-label': t(
+                    actionWorking === 'mergeAndDelete'
+                      ? 'merging'
+                      : 'mergeAndDelete',
+                  ),
+                  onClick: () => onFollowUp('mergeAndDelete'),
+                },
+                actionWorking === 'mergeAndDelete'
+                  ? actionIcon('loading')
+                  : h(
+                      'span',
+                      { style: { display: 'inline-flex', gap: 3 } },
+                      actionIcon('merge'),
+                      actionIcon('delete'),
+                    ),
+              )
+            : null,
+          openSettings ? settingsButton(openSettings) : null,
+        ),
+        problem
+          ? h('div', { className: 'dgc-notice dgc-error' }, problem)
+          : null,
+        notice
+          ? h(
+              'div',
+              {
+                className: 'dgc-notice dgc-error',
+                role: 'alert',
+                style: { whiteSpace: 'pre-wrap' },
+              },
+              errorText(notice),
+            )
+          : null,
+        feedback
+          ? h(
+              'div',
+              {
+                key: feedback.id,
+                className: 'dgc-feedback',
+                role: 'status',
+                'aria-label': t('completed'),
+              },
+              h(
+                'div',
+                {
+                  className: 'dgc-result-head',
+                  title: `${t('committed', { hash: feedback.hash })} · +${feedback.additions} −${feedback.deletions}`,
+                },
+                `${t('committed', { hash: feedback.hash })} · `,
+                h('span', { className: 'dgc-add' }, `+${feedback.additions}`),
+                ' ',
+                h('span', { className: 'dgc-del' }, `−${feedback.deletions}`),
+              ),
+              h(
+                'div',
+                { className: 'dgc-result-subject', title: feedback.subject },
+                feedback.subject,
+              ),
+              floatingPreference.showTokenDetails
+                ? h(
+                    'div',
+                    {
+                      className: 'dgc-result-metrics',
+                      title: tokenLine(feedback.llm),
+                    },
+                    tokenLine(feedback.llm),
+                  )
+                : null,
+              h(
+                'div',
+                {
+                  className: 'dgc-countdown-track',
+                  role: 'progressbar',
+                  'aria-label': t('countdown'),
+                  'aria-valuemin': 0,
+                  'aria-valuemax': 10,
+                },
+                h('div', {
+                  className: 'dgc-countdown-fill',
+                  style: {
+                    backgroundColor: floatingPreference.countdownColor,
+                    // Keep the same CSS animation timeline across repeated hover
+                    // transitions. Rewriting negative animationDelay while the
+                    // animation runs can jump it to its already-finished frame.
+                    animationPlayState: feedback.paused ? 'paused' : 'running',
+                  },
+                }),
+              ),
+            )
+          : null,
+        skipped ? h('div', { className: 'dgc-subtle', role: 'status' }, t('nothingToCommit')) : null,
+        actionResult(pushFeedback.value, 'push', !!feedback),
+        actionResult(
+          mergeFeedback.value,
+          'mergeAndDelete',
+          !!feedback || !!pushFeedback.value,
+        ),
+    ]
+  }
+
+  function ChildRepository({ entry, label, workspaceCwd, sessionId, registry, feedbackHovered, floatingPreference }: {
+    entry: GitRepositoryEntry; label: string; workspaceCwd: string; sessionId: string; registry: RepositoryRegistry;
+    feedbackHovered: React.MutableRefObject<boolean>; floatingPreference: typeof visibility.value
+  }) {
+    const repository = useRepository(entry.root, sessionId, workspaceCwd, feedbackHovered)
+    const latest = React.useRef(repository)
+    latest.current = repository
+    React.useLayoutEffect(() => {
+      registry.set(entry.root, latest)
+      return () => {
+        if (registry.get(entry.root) === latest) registry.delete(entry.root)
+      }
+    }, [registry, entry.root])
+    return h('section', { className: 'dgc-repository', 'aria-label': entry.relativePath },
+      h('div', { className: 'dgc-repository-name', title: entry.relativePath }, label),
+      h('div', { className: 'dgc-branch', title: repository.data?.isRepository ? repository.data.branch : undefined },
+        repository.data?.isRepository ? repository.data.branch : t('loading')),
+      ...repositoryContent(repository, floatingPreference),
+    )
+  }
+
   function CommitPill(props: {
     useSessions: <T>(
       fn: (snapshot: {
@@ -707,31 +1286,118 @@ function apply(ctx: ClientContext) {
       visibility.getSnapshot,
       visibility.getSnapshot,
     )
-    const [statusEntry, setStatusEntry] = React.useState<{
-      cwd: string
-      data: RepoStatus
-    } | null>(null)
-    // Index status by cwd to avoid showing the previous Session's repository while switching.
-    const data =
-      statusEntry != null && statusEntry.cwd === cwd ? statusEntry.data : null
-    const [problem, setProblem] = React.useState('')
-    const [working, setWorking] = React.useState(false)
-    const handledCommitId = React.useRef<number | null>(null)
-    const activeCommitId = React.useRef<number | null>(null)
-    const lastObservedCommitId = React.useRef<number | null>(null)
-    const [notice, setNotice] = React.useState<TextError>('')
-    const [feedback, setFeedback] = React.useState<CommitFeedback | null>(null)
-    const feedbackSequence = React.useRef(0)
+    const [groupEntry, setGroupEntry] = React.useState<{ cwd: string; group: GitWorkspace } | null>(null)
+    const [groupError, setGroupError] = React.useState('')
+    const group = groupEntry && groupEntry.cwd === cwd ? groupEntry.group : null
+    const children = group?.includeSubrepositories ? group.children : []
+    const workspaceCwd = group?.includeSubrepositories ? group.directory : undefined
     const feedbackHovered = React.useRef(false)
-    const pushFeedback = useActionFeedback(cwd, feedbackHovered)
-    const mergeFeedback = useActionFeedback(cwd, feedbackHovered)
-    const [pushReady, setPushReady] = React.useState(false)
-    const [actionWorking, setActionWorking] = React.useState<
-      'push' | 'mergeAndDelete' | null
-    >(null)
-    const actionLock = React.useRef<string | null>(null)
-    const viewEpoch = React.useRef({ cwd })
-    if (viewEpoch.current.cwd !== cwd) viewEpoch.current = { cwd }
+    const view = React.useRef({ cwd, sessionId, registry: new Map() as RepositoryRegistry, batching: false })
+    if (view.current.cwd !== cwd || view.current.sessionId !== sessionId) {
+      view.current = { cwd, sessionId, registry: new Map(), batching: false }
+      feedbackHovered.current = false
+    }
+    const [batch, setBatch] = React.useState<typeof view.current | null>(null)
+    const mounted = React.useRef(false)
+    React.useEffect(() => {
+      mounted.current = true
+      return () => { mounted.current = false }
+    }, [])
+    const [windowNotice, setNotice] = React.useState<TextError>('')
+    // Changing the group's action scope does not change the main repository's identity.
+    const main = useRepository(group?.root ?? cwd, sessionId, group?.root ? workspaceCwd : undefined, feedbackHovered, cwd)
+    const data = main.data?.isRepository ? main.data : null
+    const isNonGit = main.data?.isRepository === false && !children.length
+    const hiddenNonGit = isNonGit && (!floatingPreference.ready || floatingPreference.hide)
+    const { feedback, pushFeedback, mergeFeedback } = main
+    React.useEffect(() => {
+      if (!cwd) return
+      let active = true
+      let reading = false
+      let revision = 0
+      let discovery: GitWorkspace | undefined
+      let awaitingPreview: WorkspaceSelection | undefined
+      setGroupError('')
+      setNotice('')
+      const updateGroup = (group: GitWorkspace) => {
+        setGroupEntry((current) => current?.cwd === cwd && sameWorkspace(current.group, group) ? current : { cwd, group })
+        setGroupError(group.scanError ?? '')
+      }
+      const applySelection = ({ includeSubrepositories, excludedSubrepositoryPaths }: WorkspaceSelection) => {
+        const source = discovery
+        if (!includeSubrepositories) setGroupError('')
+        else if (source) setGroupError(source.scanError ?? '')
+        setGroupEntry((current) => {
+          const base = source ?? (current?.cwd === cwd ? current.group : undefined)
+          if (!base) return current
+          const excluded = new Set(excludedSubrepositoryPaths)
+          const children = includeSubrepositories ? base.children.filter((child) => !excluded.has(child.relativePath)) : []
+          const group = { ...base, includeSubrepositories, children, scanError: includeSubrepositories ? base.scanError : undefined }
+          return current?.cwd === cwd && sameWorkspace(current.group, group) ? current : { cwd, group }
+        })
+      }
+      const onWorkspaceUpdate = (update: WorkspaceUpdate) => {
+        if (update.cwd !== cwd) return
+        if ('preview' in update) {
+          discovery = update.preview
+          if (!awaitingPreview) return
+          applySelection(awaitingPreview)
+          awaitingPreview = undefined
+        } else {
+          // Apply a saved preference to the existing discovery without restarting polling.
+          revision++
+          awaitingPreview = update.selection.includeSubrepositories && !discovery ? update.selection : undefined
+          applySelection(update.selection)
+        }
+      }
+      workspaceUpdates.add(onWorkspaceUpdate)
+      const refresh = async () => {
+        if (reading) return
+        reading = true
+        const startedAtRevision = revision
+        try {
+          const group = await rpc('workspaceRepositories', { cwd })
+          if (active && revision === startedAtRevision) {
+            awaitingPreview = undefined
+            updateGroup(group)
+          }
+        } catch (error) {
+          if (active && revision === startedAtRevision) setGroupError(errorMessage(error))
+        } finally { reading = false }
+      }
+      void refresh()
+      const interval = setInterval(() => { void refresh() }, 30000)
+      return () => {
+        active = false
+        workspaceUpdates.delete(onWorkspaceUpdate)
+        clearInterval(interval)
+      }
+    }, [cwd, sessionId])
+    const pauseFeedback = () => {
+      feedbackHovered.current = true
+      main.pauseFeedback()
+      for (const repo of view.current.registry.values()) repo.current.pauseFeedback()
+    }
+    const resumeFeedback = () => {
+      feedbackHovered.current = false
+      main.resumeFeedback()
+      for (const repo of view.current.registry.values()) repo.current.resumeFeedback()
+    }
+    const commitAll = async () => {
+      const epoch = view.current
+      if (epoch.batching || !children.length) return
+      epoch.batching = true
+      setBatch(epoch)
+      try {
+        await Promise.allSettled([
+          ...(data || group?.root ? [main.onCommit(true)] : []),
+          ...children.map(({ root }) => epoch.registry.get(root)?.current.onCommit(true)),
+        ])
+      } finally {
+        epoch.batching = false
+        if (mounted.current && view.current === epoch) setBatch(null)
+      }
+    }
     const [collapsed, setCollapsed] = React.useState(false)
     const position = React.useSyncExternalStore(
       floatingPosition.subscribe,
@@ -772,165 +1438,6 @@ function apply(ctx: ClientContext) {
         valid = false
       }
     }, [cwd])
-    const showCommitResult = (result: GitCommitResult, id: number | null) => {
-      if (id != null && handledCommitId.current === id) return
-      if (id != null) handledCommitId.current = id
-      if (result.success) {
-        setPushReady(true)
-        setFeedback({
-          id: ++feedbackSequence.current,
-          hash: result.hash,
-          additions: result.additions,
-          deletions: result.deletions,
-          subject: String(result.message ?? '')
-            .split(/\r?\n/, 1)[0]
-            .trim(),
-          llm: result.llm ?? null,
-          paused: feedbackHovered.current,
-          remainingMs: 10000,
-          expiresAt: Date.now() + 10000,
-        })
-      } else setNotice({ key: 'commitFailed', reason: result.error })
-    }
-    React.useEffect(() => {
-      feedbackHovered.current = false
-      handledCommitId.current = null
-      activeCommitId.current = null
-      lastObservedCommitId.current = null
-      setWorking(false)
-      setPushReady(false)
-      setActionWorking(null)
-      actionLock.current = null
-      if (!cwd) {
-        setStatusEntry(null)
-        setProblem('')
-        return
-      }
-      let cancelled = false,
-        previousToken: number | null | undefined = undefined,
-        lastFull = 0,
-        reading = false,
-        notRepo = false
-      const refresh = async () => {
-        if (reading) return
-        reading = true
-        try {
-          const status = await rpc('status', { cwd })
-          if (!cancelled) {
-            notRepo = status.isRepository === false
-            setStatusEntry({ cwd, data: status })
-            setProblem('')
-          }
-        } catch (error) {
-          if (!cancelled) {
-            setStatusEntry(null)
-            setProblem(errorMessage(error))
-          }
-        } finally {
-          reading = false
-          lastFull = Date.now()
-        }
-      }
-      const tick = async () => {
-        if (cancelled) return
-        // Without a Git repository no need to launch Git every 900ms.
-        // A 30s probe also detects a later `git init` in the same directory.
-        if (notRepo) {
-          if (Date.now() - lastFull >= 30000) await refresh()
-          return
-        }
-        try {
-          const { token, commitState } = await rpc('changeToken', { cwd })
-          if (cancelled) return
-          if (commitState) {
-            if (lastObservedCommitId.current === null)
-              lastObservedCommitId.current = commitState.id
-            const isNewResult = commitState.id > lastObservedCommitId.current
-            if (commitState.working) {
-              activeCommitId.current = commitState.id
-              setWorking(true)
-            } else {
-              setWorking(false)
-              if (
-                commitState.result &&
-                (activeCommitId.current === commitState.id || isNewResult)
-              ) {
-                showCommitResult(commitState.result, commitState.id)
-                activeCommitId.current = null
-              }
-            }
-            lastObservedCommitId.current = Math.max(
-              lastObservedCommitId.current,
-              commitState.id,
-            )
-          } else setWorking(false)
-          if (previousToken !== token || Date.now() - lastFull > 30000) {
-            previousToken = token
-            await refresh()
-          }
-        } catch {
-          if (Date.now() - lastFull > 5000) await refresh()
-        }
-      }
-      setStatusEntry(null)
-      setNotice('')
-      setFeedback(null)
-      setProblem('')
-      void tick()
-      const interval = setInterval(() => {
-        void tick()
-      }, 900)
-      return () => {
-        cancelled = true
-        clearInterval(interval)
-      }
-    }, [cwd])
-    React.useEffect(() => {
-      if (!feedback || feedback.paused) return
-      // Paused notices have no active dismissal timer. Resuming schedules
-      // exactly the remaining time, with cleanup guarding replacement.
-      const remaining = Math.max(0, feedback.expiresAt - Date.now())
-      if (remaining === 0) {
-        setFeedback((current) => (current === feedback ? null : current))
-        return
-      }
-      const timer = setTimeout(
-        () => setFeedback((current) => (current === feedback ? null : current)),
-        remaining,
-      )
-      return () => clearTimeout(timer)
-    }, [feedback])
-    const pauseFeedback = () => {
-      feedbackHovered.current = true
-      pushFeedback.pause()
-      mergeFeedback.pause()
-      setFeedback((current) =>
-        current && !current.paused
-          ? {
-              ...current,
-              paused: true,
-              remainingMs: Math.max(0, current.expiresAt - Date.now()),
-            }
-          : current,
-      )
-    }
-    const resumeFeedback = () => {
-      feedbackHovered.current = false
-      pushFeedback.resume()
-      mergeFeedback.resume()
-      setFeedback((current) =>
-        current && current.paused
-          ? {
-              ...current,
-              paused: false,
-              expiresAt: Date.now() + current.remainingMs,
-            }
-          : current,
-      )
-    }
-    const isNonGit = data?.isRepository === false
-    const hiddenNonGit =
-      isNonGit && (!floatingPreference.ready || floatingPreference.hide)
     // Watch both the pane and the panel: window resizing, folding, or a new
     // commit feedback line may reduce available space or increase card height.
     React.useEffect(() => {
@@ -1057,398 +1564,69 @@ function apply(ctx: ClientContext) {
       pinUpperRight(event)
       setCollapsed(true)
     }
-    if (collapsed)
-      return h(
-        'div',
-        { className: 'dgc-root', style: location, ref: rootRef },
-        h(
-          'div',
-          { className: 'dgc-card dgc-card-collapsed' },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dgc-collapsed-trigger',
-              title: t('gitCommit'),
-              'aria-label': t('gitCommit'),
-              ...dragHandlers,
-              onClick: () => {
-                if (suppressClick.current) {
-                  suppressClick.current = false
-                  return
-                }
-                setCollapsed(false)
-              },
-            },
-            actionIcon('git'),
-            isNonGit
-              ? h(
-                  'span',
-                  { className: 'dgc-git-cross', 'aria-hidden': true },
-                  actionIcon('cross'),
-                )
-              : null,
-          ),
-        ),
-      )
-    if (isNonGit)
-      return h(
-        'div',
-        { className: 'dgc-root', style: location, ref: rootRef },
-        h(
-          'div',
-          { className: 'dgc-card dgc-card-no-repo', role: 'status' },
-          h(
-            'div',
-            { className: 'dgc-line' },
-            h(
-              'span',
-              {
-                className: 'dgc-no-repo',
-                title: t('dragWindow'),
-                ...dragHandlers,
-              },
-              t('notRepository'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dgc-fold',
-                title: t('collapse'),
-                'aria-label': t('collapse'),
-                onClick: fold,
-              },
-              actionIcon('collapse'),
-            ),
-          ),
-        ),
-      )
-    const hasChanges =
-      data &&
-      (data.additions ||
-        data.deletions ||
-        data.untracked ||
-        data.binary ||
-        data.stagedFiles)
-    const onCommit = async () => {
-      if (working || actionLock.current || !hasChanges) return
-      const epoch = viewEpoch.current
-      actionLock.current = 'commit'
-      setWorking(true)
-      setNotice('')
-      setFeedback(null)
-      try {
-        const result = await rpc('commit', { cwd, sessionId })
-        if (viewEpoch.current !== epoch) return
-        showCommitResult(result, activeCommitId.current)
-        const status = await rpc('status', { cwd })
-        if (viewEpoch.current === epoch) setStatusEntry({ cwd, data: status })
-      } catch (error) {
-        if (viewEpoch.current === epoch)
-          setNotice({ key: 'commitFailed', reason: errorMessage(error) })
-      } finally {
-        if (viewEpoch.current === epoch) {
-          setWorking(false)
-          actionLock.current = null
-        }
-      }
-    }
-    const onFollowUp = async (kind: 'push' | 'mergeAndDelete') => {
-      if (working || actionLock.current || data?.isRepository !== true) return
-      const epoch = viewEpoch.current
-      const targetFeedback = kind === 'push' ? pushFeedback : mergeFeedback
-      actionLock.current = kind
-      setActionWorking(kind)
-      try {
-        const result = await rpc(kind, { cwd })
-        if (viewEpoch.current !== epoch) return
-        targetFeedback.show(result)
-        if (kind === 'mergeAndDelete' && result.merged) setPushReady(true)
-        // A status refresh failure must not turn a successful Git operation
-        // into failure or replace its independent result notification.
-        try {
-          const status = await rpc('status', { cwd })
-          if (viewEpoch.current === epoch) setStatusEntry({ cwd, data: status })
-        } catch (error) {
-          if (viewEpoch.current === epoch) setProblem(errorMessage(error))
-        }
-      } catch (error) {
-        if (viewEpoch.current === epoch)
-          targetFeedback.show({ success: false, error: errorMessage(error) })
-      } finally {
-        if (viewEpoch.current === epoch) {
-          actionLock.current = null
-          setActionWorking(null)
-        }
-      }
-    }
-    const actionResult = (
-      entry: ActionFeedback | null,
-      kind: string,
-      hasPrevious: boolean,
-    ) => {
-      if (!entry) return null
-      const message = entry.success
-        ? kind === 'push'
-          ? t(entry.upToDate ? 'pushUpToDate' : 'pushed')
-          : t('mergedAndDeleted', entry)
-        : t(kind === 'push' ? 'pushFailed' : 'mergeFailed', {
-            reason: entry.error,
-          })
-      return h(
-        'div',
-        { key: `${kind}-${entry.id}` },
-        hasPrevious ? h('hr', { className: 'dgc-feedback-divider' }) : null,
-        h(
-          'div',
-          {
-            className: 'dgc-action-feedback',
-            role: entry.success ? 'status' : 'alert',
-          },
-          h(
-            'div',
-            {
-              className: entry.success
-                ? `dgc-result-subject${kind === 'mergeAndDelete' ? ' dgc-result-subject-wrap' : ''}`
-                : 'dgc-notice dgc-error',
-              title: message,
-            },
-            message,
-          ),
-          h(
-            'div',
-            {
-              className: 'dgc-countdown-track',
-              role: 'progressbar',
-              'aria-label': t(
-                kind === 'push' ? 'pushCountdown' : 'mergeCountdown',
-              ),
-              'aria-valuemin': 0,
-              'aria-valuemax': 10,
-            },
-            h('div', {
-              className: 'dgc-countdown-fill',
-              style: {
-                backgroundColor: floatingPreference.countdownColor,
-                animationPlayState: entry.paused ? 'paused' : 'running',
-              },
-            }),
-          ),
-        ),
-      )
-    }
-    const grip = h(
-      'span',
-      {
-        className: 'dgc-grip',
-        title: t('dragWindow'),
-        ...dragHandlers,
+    const compact = collapsed ? h('button', {
+      type: 'button', className: 'dgc-collapsed-trigger', title: t('gitCommit'), 'aria-label': t('gitCommit'), ...dragHandlers,
+      onClick: () => {
+        if (suppressClick.current) { suppressClick.current = false; return }
+        setCollapsed(false)
       },
-      '⠿',
-    )
-    return h(
-      'div',
-      { className: 'dgc-root', style: location, ref: rootRef },
-      h(
-        'div',
-        {
-          className: 'dgc-card',
-          onMouseEnter: pauseFeedback,
-          onMouseLeave: resumeFeedback,
-        },
-        h(
-          'div',
-          { className: 'dgc-line' },
-          grip,
-          h(
-            'span',
-            { className: 'dgc-branch', title: data?.branch ?? 'Git…' },
-            data?.branch ?? 'Git…',
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dgc-fold',
-              title: t('collapse'),
-              'aria-label': t('collapse'),
-              onClick: fold,
-            },
-            actionIcon('collapse'),
-          ),
+    }, actionIcon('git'), isNonGit ? h('span', { className: 'dgc-git-cross', 'aria-hidden': true }, actionIcon('cross')) : null) : null
+    const openSettings = () => {
+      try { ctx.sidebarRight.openTab(TAB_KIND) }
+      catch (error) { setNotice(errorMessage(error)) }
+    }
+    const foldButton = h('button', {
+      type: 'button', className: 'dgc-fold', title: t('collapse'),
+      'aria-label': t('collapse'), onClick: fold,
+    }, actionIcon('collapse'))
+    const grip = h('span', { className: 'dgc-grip', title: t('dragWindow'), ...dragHandlers }, '⠿')
+    const hasMain = !!data || !!group?.root
+    const nameCounts = new Map<string, number>()
+    for (const { name } of children) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+    const divider = () => h('hr', { className: 'dgc-repository-divider' })
+    const branchTitle = data?.branch ?? 'Git…'
+    return h('div', { className: 'dgc-root', style: location, ref: rootRef },
+      h('div', {
+        className: 'dgc-card' + (collapsed ? ' dgc-card-collapsed' : isNonGit ? ' dgc-card-no-repo' : children.length ? ' dgc-card-multi' : ''),
+        ...(collapsed ? {} : { onMouseEnter: pauseFeedback, onMouseLeave: resumeFeedback }),
+        ...(isNonGit && !collapsed ? { role: 'status' } : {}),
+      },
+      compact,
+      !collapsed && children.length > 0 ? h('div', { className: 'dgc-batch-bar' },
+        h('div', { className: 'dgc-line' },
+          !hasMain ? grip : null,
+          h('button', {
+            type: 'button', className: 'dgc-button dgc-icon-button dgc-primary dgc-batch',
+            disabled: batch === view.current, 'aria-label': t('commitAll'), title: t('commitAll'), onClick: commitAll,
+          }, actionIcon(batch === view.current ? 'loading' : 'commit'), t('commitAll')),
+          settingsButton(openSettings),
+          !hasMain ? foldButton : null,
         ),
-        h(
-          'div',
-          { className: 'dgc-numbers' },
-          h('span', { className: 'dgc-add' }, `+${data?.additions ?? 0}`),
-          h('span', { className: 'dgc-del' }, `−${data?.deletions ?? 0}`),
-        ),
-        h(
-          'div',
-          { className: 'dgc-line dgc-actions' },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dgc-button dgc-icon-button dgc-primary',
-              disabled: working || !!actionWorking || !hasChanges,
-              onClick: onCommit,
-              title: working
-                ? t('committingTitle')
-                : data?.stagedFiles
-                  ? t('stagedOnly')
-                  : t('stageAll'),
-              'aria-label': working
-                ? t('committing')
-                : data?.stagedFiles
-                  ? t('stagedOnly')
-                  : t('stageAll'),
-            },
-            actionIcon(working ? 'loading' : 'commit'),
-          ),
-          pushReady
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dgc-button dgc-icon-button dgc-secondary',
-                  disabled: working || !!actionWorking,
-                  title: t(actionWorking === 'push' ? 'pushing' : 'push'),
-                  'aria-label': t(
-                    actionWorking === 'push' ? 'pushing' : 'push',
-                  ),
-                  onClick: () => onFollowUp('push'),
-                },
-                actionIcon(actionWorking === 'push' ? 'loading' : 'push'),
-              )
-            : null,
-          data?.canMergeAndDelete
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  className:
-                    'dgc-button dgc-icon-button dgc-secondary dgc-merge-delete',
-                  disabled: working || !!actionWorking,
-                  title: t(
-                    actionWorking === 'mergeAndDelete'
-                      ? 'merging'
-                      : 'mergeAndDelete',
-                  ),
-                  'aria-label': t(
-                    actionWorking === 'mergeAndDelete'
-                      ? 'merging'
-                      : 'mergeAndDelete',
-                  ),
-                  onClick: () => onFollowUp('mergeAndDelete'),
-                },
-                actionWorking === 'mergeAndDelete'
-                  ? actionIcon('loading')
-                  : h(
-                      'span',
-                      { style: { display: 'inline-flex', gap: 3 } },
-                      actionIcon('merge'),
-                      actionIcon('delete'),
-                    ),
-              )
-            : null,
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dgc-button dgc-icon-button dgc-secondary',
-              title: t('commitSettings'),
-              'aria-label': t('commitSettings'),
-              onClick: () => {
-                if (data?.isRepository !== true) return
-                try {
-                  ctx.sidebarRight.openTab(TAB_KIND)
-                } catch (error) {
-                  setNotice(errorMessage(error))
-                }
-              },
-            },
-            actionIcon('settings'),
-          ),
-        ),
-        problem
-          ? h('div', { className: 'dgc-notice dgc-error' }, problem)
-          : null,
-        notice
-          ? h(
-              'div',
-              {
-                className: 'dgc-notice dgc-error',
-                role: 'alert',
-                style: { whiteSpace: 'pre-wrap' },
-              },
-              errorText(notice),
-            )
-          : null,
-        feedback
-          ? h(
-              'div',
-              {
-                key: feedback.id,
-                className: 'dgc-feedback',
-                role: 'status',
-                'aria-label': t('completed'),
-              },
-              h(
-                'div',
-                {
-                  className: 'dgc-result-head',
-                  title: `${t('committed', { hash: feedback.hash })} · +${feedback.additions} −${feedback.deletions}`,
-                },
-                `${t('committed', { hash: feedback.hash })} · `,
-                h('span', { className: 'dgc-add' }, `+${feedback.additions}`),
-                ' ',
-                h('span', { className: 'dgc-del' }, `−${feedback.deletions}`),
-              ),
-              h(
-                'div',
-                { className: 'dgc-result-subject', title: feedback.subject },
-                feedback.subject,
-              ),
-              floatingPreference.showTokenDetails
-                ? h(
-                    'div',
-                    {
-                      className: 'dgc-result-metrics',
-                      title: tokenLine(feedback.llm),
-                    },
-                    tokenLine(feedback.llm),
-                  )
-                : null,
-              h(
-                'div',
-                {
-                  className: 'dgc-countdown-track',
-                  role: 'progressbar',
-                  'aria-label': t('countdown'),
-                  'aria-valuemin': 0,
-                  'aria-valuemax': 10,
-                },
-                h('div', {
-                  className: 'dgc-countdown-fill',
-                  style: {
-                    backgroundColor: floatingPreference.countdownColor,
-                    // Keep the same CSS animation timeline across repeated hover
-                    // transitions. Rewriting negative animationDelay while the
-                    // animation runs can jump it to its already-finished frame.
-                    animationPlayState: feedback.paused ? 'paused' : 'running',
-                  },
-                }),
-              ),
-            )
-          : null,
-        actionResult(pushFeedback.value, 'push', !!feedback),
-        actionResult(
-          mergeFeedback.value,
-          'mergeAndDelete',
-          !!feedback || !!pushFeedback.value,
-        ),
+        divider(),
+      ) : null,
+      !collapsed && (hasMain || !children.length)
+        ? isNonGit
+          ? h('div', { className: 'dgc-line' },
+            h('span', { className: 'dgc-no-repo', title: t('dragWindow'), ...dragHandlers }, t('notRepository')),
+            settingsButton(openSettings), foldButton,
+          )
+          : h('div', { className: 'dgc-repository' },
+            h('div', { className: 'dgc-line' }, grip, h('span', { className: 'dgc-branch', title: branchTitle }, branchTitle), foldButton),
+            ...repositoryContent(main, floatingPreference, children.length ? undefined : openSettings, !group),
+          )
+        : null,
+      children.length && workspaceCwd ? h('div', { className: 'dgc-repository-list', hidden: collapsed },
+        ...children.map((entry, index) => h('div', { key: entry.root, className: 'dgc-repository-row' },
+          hasMain || index > 0 ? divider() : null,
+          h(ChildRepository, {
+            entry, label: nameCounts.get(entry.name) === 1 ? entry.name : entry.relativePath,
+            workspaceCwd, sessionId, registry: view.current.registry, feedbackHovered, floatingPreference,
+          }),
+        )),
+      ) : null,
+      !collapsed && (groupError || windowNotice) ? h('div', { className: 'dgc-notice dgc-error', role: 'alert' },
+        groupError ? t('scanFailed', { reason: groupError }) : errorText(windowNotice),
+      ) : null,
       ),
     )
   }
@@ -1465,6 +1643,9 @@ function apply(ctx: ClientContext) {
     const [models, setModels] = React.useState<Catalog['models']>([])
     const [defaultModel, setDefaultModel] =
       React.useState<ModelSelection | null>(null)
+    const [preview, setPreview] = React.useState<{ cwd: string; value?: GitWorkspace; error?: string } | null>(null)
+    const [limitDraft, setLimitDraft] = React.useState<{ key: string; text: string } | null>(null)
+    const [retryDraft, setRetryDraft] = React.useState<string | null>(null)
     const [loadError, setLoadError] = React.useState('')
     const [saveError, setSaveError] = React.useState<TextError>('')
     const saverRef = React.useRef<ReturnType<typeof createAutoSaver> | null>(
@@ -1473,6 +1654,8 @@ function apply(ctx: ClientContext) {
     React.useEffect(() => {
       let active = true
       setForm(null)
+      setLimitDraft(null)
+      setRetryDraft(null)
       setLoadError('')
       setSaveError('')
       // Global settings remain readable even when cwd is outside a repository.
@@ -1507,9 +1690,39 @@ function apply(ctx: ClientContext) {
       if (form?.isRepository === false) setActiveTab('global')
     }, [form?.isRepository])
     React.useEffect(() => {
+      if (!cwd || activeTab !== 'repository') return
+      let active = true
+      let reading = false
+      const refresh = async () => {
+        if (reading) return
+        reading = true
+        try {
+          const value = await rpc('workspaceRepositories', { cwd, discover: true })
+          if (active) {
+            publishWorkspaceUpdate({ cwd, preview: value })
+            setPreview((current) => current?.cwd === cwd && current.value && sameWorkspace(current.value, value, false)
+              ? current : { cwd, value })
+          }
+        } catch (error) {
+          if (active) {
+            const message = errorMessage(error)
+            setPreview((current) => current?.cwd === cwd && current.error === message ? current : { cwd, error: message })
+          }
+        } finally { reading = false }
+      }
+      void refresh()
+      const interval = setInterval(() => { void refresh() }, 30000)
+      return () => { active = false; clearInterval(interval) }
+    }, [cwd, activeTab])
+    React.useEffect(() => {
       let active = true
       const saver = createAutoSaver(
-        (patch) => rpc('saveSettings', { cwd, patch }),
+        async (patch) => {
+          const value = await rpc('saveSettings', { cwd, patch })
+          if (Object.hasOwn(patch, 'includeSubrepositories') || Object.hasOwn(patch, 'subrepositorySelection'))
+            publishWorkspaceUpdate({ cwd, selection: value })
+          return value
+        },
         (error) => {
           if (active) setSaveError(error)
         },
@@ -1660,6 +1873,99 @@ function apply(ctx: ClientContext) {
           ),
         ),
       )
+    const validConcurrency = (text: string) => {
+      const value = Number(text)
+      return Number.isSafeInteger(value) && value >= 1
+    }
+    const concurrencyField = (selection: ModelSelection | null) => {
+      const key = selection ? modelConcurrencyKey(selection) : ''
+      const text = limitDraft && limitDraft.key === key ? limitDraft.text
+        : String(form?.modelConcurrency?.[key] ?? DEFAULT_MODEL_CONCURRENCY)
+      const invalid = !!key && !validConcurrency(text)
+      return h('label', { className: 'dgc-field', key: 'model-concurrency' },
+        t('modelConcurrency'),
+        h('input', {
+          type: 'number', min: 1, step: 1, disabled: !selection, value: text,
+          'aria-label': t('modelConcurrency'), 'aria-invalid': invalid,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+            const text = event.target.value
+            setLimitDraft({ key, text })
+            if (!validConcurrency(text)) return
+            const patch = { [key]: Number(text) }
+            setForm((current) => current && { ...current, modelConcurrency: { ...current.modelConcurrency, ...patch } })
+            setSaveError('')
+            saverRef.current?.update('modelConcurrency', patch)
+          },
+          onBlur: () => {
+            setLimitDraft(null)
+            void saverRef.current?.flush()
+          },
+        }),
+        invalid ? h('span', { className: 'dgc-subtle', role: 'status' }, t('invalidConcurrency')) : null,
+      )
+    }
+    const validRetryCount = (text: string) =>
+      text.trim() !== '' && Number.isSafeInteger(Number(text)) && Number(text) >= 0
+    const retryCountField = () => {
+      const text = retryDraft ?? String(form?.retryCount ?? DEFAULT_RETRY_COUNT)
+      const invalid = !validRetryCount(text)
+      return h('label', { className: 'dgc-field', key: 'retry-count' },
+        t('retryCount'),
+        h('input', {
+          type: 'number', min: 0, step: 1, value: text,
+          'aria-label': t('retryCount'), 'aria-invalid': invalid,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+            const value = event.target.value
+            setRetryDraft(value)
+            if (validRetryCount(value)) update('retryCount', Number(value))
+          },
+          onBlur: () => {
+            setRetryDraft(null)
+            void saverRef.current?.flush()
+          },
+        }),
+        invalid ? h('span', { className: 'dgc-subtle', role: 'status' }, t('invalidRetryCount')) : null,
+      )
+    }
+    const selectSubrepository = (path: string, selected: boolean) => {
+      setForm((current) => {
+        if (!current) return current
+        const excluded = new Set(current.excludedSubrepositoryPaths)
+        if (selected) excluded.delete(path)
+        else excluded.add(path)
+        return { ...current, excludedSubrepositoryPaths: [...excluded] }
+      })
+      setSaveError('')
+      saverRef.current?.update('subrepositorySelection', { [path]: selected }, true)
+    }
+    const visiblePreview = preview?.cwd === cwd ? preview : null
+    const excludedPaths = new Set(form?.excludedSubrepositoryPaths)
+    const repositoryPaths = !form || !cwd ? [] : [
+      h('code', { className: 'dgc-repo-path', key: 'path' }, form.root ?? visiblePreview?.value?.directory ?? cwd),
+      h('label', { className: 'dgc-check', key: 'include-subrepositories' },
+        h('input', {
+          type: 'checkbox', checked: form.includeSubrepositories === true,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => update('includeSubrepositories', event.target.checked, true),
+        }),
+        t('includeSubrepositories'),
+      ),
+      visiblePreview?.value?.children.length ? h('ul', {
+        key: 'subrepository-paths', className: 'dgc-path-list',
+        'aria-label': t('subrepositories'), title: visiblePreview.value.directory,
+      }, ...visiblePreview.value.children.map((child) =>
+        h('li', { key: child.root }, h('label', { className: 'dgc-check' },
+          h('input', {
+            type: 'checkbox', checked: !excludedPaths.has(child.relativePath),
+            onChange: (event: React.ChangeEvent<HTMLInputElement>) => selectSubrepository(child.relativePath, event.target.checked),
+          }),
+          h('code', { className: 'dgc-repo-path' }, child.relativePath),
+        )),
+      )) : !visiblePreview?.error && !visiblePreview?.value?.scanError
+        ? h('div', { key: 'no-subdirectories', className: 'dgc-subtle' }, t(visiblePreview ? 'noSubrepositories' : 'loading')) : null,
+      visiblePreview?.error || visiblePreview?.value?.scanError ? h('div', {
+        key: 'scan-error', className: 'dgc-notice dgc-error', role: 'alert',
+      }, t('scanFailed', { reason: visiblePreview.error ?? visiblePreview.value?.scanError })) : null,
+    ]
     const content = !form
       ? null
       : activeTab === 'repository'
@@ -1671,6 +1977,7 @@ function apply(ctx: ClientContext) {
                   ? selectedModelKey(form.repositoryModel)
                   : 'inherit-global',
                 (e) => {
+                  setLimitDraft(null)
                   const choice = e.target.value
                   const selected = models.find(
                     (entry) => selectedModelKey(entry) === choice,
@@ -1688,6 +1995,7 @@ function apply(ctx: ClientContext) {
                 t('inheritGlobal', { model: inheritedModelName }),
                 'inherit-global',
               ),
+              form.repositoryModel ? concurrencyField(form.repositoryModel) : null,
               h('hr', {
                 key: 'repository-divider',
                 className: 'dgc-settings-divider',
@@ -1717,18 +2025,15 @@ function apply(ctx: ClientContext) {
                   placeholder: t('repositoryPlaceholder'),
                 }),
               ),
-              h('code', { className: 'dgc-repo-path', key: 'path' }, form.root),
+              ...repositoryPaths,
             ]
-          : h(
-              'div',
-              { className: 'dgc-subtle', key: 'no-repo' },
-              t('notRepository'),
-            )
+          : [h('div', { className: 'dgc-subtle', key: 'no-repo' }, t('notRepository')), ...repositoryPaths]
         : [
             modelSelect(
               'global-model',
               selectedModelKey(form.model),
               (e) => {
+                setLimitDraft(null)
                 const choice = e.target.value
                 const selected = models.find(
                   (entry) => selectedModelKey(entry) === choice,
@@ -1750,6 +2055,8 @@ function apply(ctx: ClientContext) {
                 : t('dshDefault'),
               '',
             ),
+            concurrencyField(effectiveGlobalModel),
+            retryCountField(),
             h('hr', {
               key: 'global-divider',
               className: 'dgc-settings-divider',

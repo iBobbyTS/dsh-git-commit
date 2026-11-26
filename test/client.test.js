@@ -68,7 +68,7 @@ function readVirtualDom(node, predicate, found = []) {
 }
 
 /** Minimal hook scheduler runs the published browser bundle (including effects). */
-function clientHarness({ initial = 'one', failSave = false, initialHide = false, initialShowTokens = false, initialColor = '#f59e0b', branchName = 'main', defaultBranch = 'main', actionResults = {}, initialPosition = null, simulateDom = false, initialGlobalModel = null, initialRepositoryModel = null, dshDefaultModel = null, fakeNow = null, initialLocale = 'en', catalogModels = [{provider:'mock',model:'m',providerName:'Mock',name:'M'}, {provider:'mock',model:'alt',providerName:'Mock',name:'Alt'}] } = {}) {
+function clientHarness({ initial = 'one', failSave = false, initialHide = false, initialShowTokens = false, initialColor = '#f59e0b', branchName = 'main', defaultBranch = 'main', actionResults = {}, initialPosition = null, simulateDom = false, initialGlobalModel = null, initialRepositoryModel = null, dshDefaultModel = null, fakeNow = null, initialLocale = 'en', subrepositories = {}, includeSubrepositories = {}, commitResult = null, catalogModels = [{provider:'mock',model:'m',providerName:'Mock',name:'M'}, {provider:'mock',model:'alt',providerName:'Mock',name:'Alt'}] } = {}) {
   const sessions = { ids: ['one', 'two'], byId: {
     one: { id: 'one', cwd: '/example/repo-one' },
     two: { id: 'two', cwd: '/example/plain-directory' },
@@ -77,6 +77,14 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
   const saved = { globalInstruction: 'Global', model: initialGlobalModel, autoHideNonGit: initialHide, showTokenDetails: initialShowTokens, countdownColor: initialColor, floatingPosition:initialPosition };
   const repoConfig = { repositoryInstruction: 'Repository', inheritGlobal: true, repositoryModel: initialRepositoryModel };
   const calls = [];
+  const includes = { ...includeSubrepositories };
+  const excludedPaths = new Map();
+  const childRoots = new Set(Object.values(subrepositories).flat().map(entry => entry.root));
+  const isRepo = cwd => cwd?.includes('repo-one') || childRoots.has(cwd);
+  const settingsFor = cwd => ({ ...saved, modelConcurrency: saved.modelConcurrency ?? {}, includeSubrepositories: includes[cwd] === true,
+    excludedSubrepositoryPaths: [...(excludedPaths.get(cwd) ?? [])],
+    ...(isRepo(cwd) ? { ...repoConfig, isRepository: true, root: cwd } : { repositoryInstruction:'',inheritGlobal:true,repositoryModel:null,isRepository:false,root:null }),
+  });
   const locale = {
     snapshot: Object.freeze({active: initialLocale, revision: 0}),
     listeners: new Set(), dictionaries: new Map(),
@@ -106,7 +114,9 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
       const scope=activeScope, idx=scope.index++;
       if (!(idx in scope.hooks)) scope.hooks[idx] = { value: typeof initial === 'function' ? initial() : initial };
       return [scope.hooks[idx].value, value => {
-        scope.hooks[idx].value=typeof value==='function'?value(scope.hooks[idx].value):value;
+        const next = typeof value === 'function' ? value(scope.hooks[idx].value) : value;
+        if (!Object.is(scope.hooks[idx].value, next)) scope.stateChanges = (scope.stateChanges ?? 0) + 1;
+        scope.hooks[idx].value = next;
       }];
     },
     useRef(initial) {
@@ -122,6 +132,7 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
       scope.pending.push({idx,callback});
     },
   };
+  React.useLayoutEffect = React.useEffect;
   const registrations = [], definitions = new Map(), slotEntries = new Map(), tabTypes = new Map(), opened=[], styleTags=[];
   const listeners = new Map();
   let observed=[];
@@ -152,7 +163,7 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
   runInNewContext(readFileSync(new URL('../lib/client.js',import.meta.url),'utf8'), {
     window,document,setTimeout:testTimeout,clearTimeout:cancelTimeout,
     Date:clockNow === null ? Date : class extends Date {static now(){return clockNow;}},
-    setInterval:(fn)=>{const id=nextInterval++; intervals.set(id,fn);return id;},
+    setInterval:(fn, delay)=>{const id=nextInterval++; intervals.set(id,{fn,delay});return id;},
     clearInterval:(id)=>intervals.delete(id),
   });
   assert.equal(registrations.length,1);
@@ -165,25 +176,35 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
     connection:{rpc:{call:async(_channel,_endpoint,{method,payload})=>{
       calls.push({method,payload});
       let value;
-      if(method==='changeToken') value={token:payload.cwd.includes('repo-one') ? 1 : null};
-      else if(method==='status')value=payload.cwd.includes('repo-one')
-        ? {isRepository:true,root:'/example/repo-one',branch:branchName,defaultBranch,canMergeAndDelete:!!defaultBranch&&branchName!==defaultBranch&&branchName!=='main',additions:268,deletions:141,stagedFiles:0,untracked:0,binary:0}
+      if(method==='changeToken') value={token:isRepo(payload.cwd) ? 1 : null};
+      else if(method==='status')value=isRepo(payload.cwd)
+        ? {isRepository:true,root:payload.cwd,branch:branchName,defaultBranch,canMergeAndDelete:!!defaultBranch&&branchName!==defaultBranch&&branchName!=='main',additions:268,deletions:141,stagedFiles:0,untracked:0,binary:0}
         : {isRepository:false,root:null};
-      else if(method==='settings')value=payload.cwd.includes('repo-one')
-        ? {...saved,...repoConfig,isRepository:true,root:'/example/repo-one'}
-        : {...saved,repositoryInstruction:'',inheritGlobal:true,repositoryModel:null,isRepository:false,root:null};
+      else if(method==='settings') value=settingsFor(payload.cwd);
+      else if(method==='workspaceRepositories') value={directory:payload.cwd,root:isRepo(payload.cwd)?payload.cwd:null,
+        includeSubrepositories:includes[payload.cwd]===true,
+        children:(subrepositories[payload.cwd] ?? []).filter(child =>
+          payload.discover || (includes[payload.cwd] && !excludedPaths.get(payload.cwd)?.has(child.relativePath)))};
       else if(method==='models')value={models:catalogModels,defaultModel:dshDefaultModel};
       else if(method==='saveSettings'){
         if(failSave)throw new Error('Permission denied');
         for(const [key,val] of Object.entries(payload.patch)) {
           if(['repositoryInstruction','inheritGlobal','repositoryModel'].includes(key)) {
             if(payload.cwd?.includes('repo-one'))repoConfig[key]=val;
-          }else saved[key]=val;
+          } else if (key==='includeSubrepositories') includes[payload.cwd]=val;
+          else if (key==='subrepositorySelection') {
+            const excluded = excludedPaths.get(payload.cwd) ?? new Set();
+            for (const [path, selected] of Object.entries(val)) {
+              if (selected) excluded.delete(path);
+              else excluded.add(path);
+            }
+            excludedPaths.set(payload.cwd, excluded);
+          }
+          else if (key==='modelConcurrency') saved.modelConcurrency={...saved.modelConcurrency,...val};
+          else saved[key]=val;
         }
-        value=payload.cwd?.includes('repo-one')
-          ? {...saved,...repoConfig,isRepository:true,root:'/example/repo-one'}
-          : {...saved,repositoryInstruction:'',inheritGlobal:true,repositoryModel:null,isRepository:false,root:null};
-      }else if(method==='commit')value={
+        value=settingsFor(payload.cwd);
+      }else if(method==='commit')value=commitResult ? await commitResult(payload) : {
         success:true,scope:'all',hash:'e9f98bd',additions:268,deletions:141,
         message:'feat(ui): show a commit summary\n\nBody: intentionally hidden in the overlay',
         llm:{calls:3,inputTokens:12450,outputTokens:680,cacheReadTokens:8000,
@@ -207,12 +228,29 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
   function mount(slot) {
     const component=definitions.get(slot);
     assert.equal(typeof component,'function',slot);
-    return {component,hooks:[],index:0,pending:[],mounted:true};
+    return {component,hooks:[],index:0,pending:[],children:new Map()};
   }
   function render(scope,props={useSessions:selector=>selector(sessions)}) {
     scope.index=0;scope.pending=[];activeScope=scope;
-    const dom=scope.component(props);
+    const tree=scope.component(props);
     activeScope=undefined;
+    const seen = new Set();
+    const expand = (node, path) => {
+      if (Array.isArray(node)) return node.map((child, i) => expand(child, path + '/' + (child?.props?.key ?? i)));
+      if (!node || typeof node !== 'object') return node;
+      if (typeof node.type !== 'function') return { ...node, children: expand(node.children, path) };
+      seen.add(path);
+      let child = scope.children.get(path);
+      if (!child) {
+        child = { component:node.type,hooks:[],index:0,pending:[],children:new Map() };
+        scope.children.set(path, child);
+      }
+      return render(child, node.props);
+    };
+    const dom=expand(tree, '');
+    for (const [key, child] of scope.children) if (!seen.has(key)) {
+      unmount(child); scope.children.delete(key);
+    }
     if(simulateDom) {
       const root=readVirtualDom(dom,n=>n.props?.className==='dgc-root')[0];
       if(root?.props?.ref) {
@@ -230,8 +268,9 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
     }
     return dom;
   }
-  function unmount(scope){for(const slot of scope.hooks)if(typeof slot?.cleanup==='function')slot.cleanup();}
+  function unmount(scope){for(const child of scope.children.values())unmount(child);for(const slot of scope.hooks)if(typeof slot?.cleanup==='function')slot.cleanup();}
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const fireIntervals = delay => Array.from(intervals.values()).filter(timer => timer.delay === delay).forEach(timer => timer.fn());
   const fireExpiry=()=>{const current=[...expiries.values()];expiries.clear();current.forEach(fn=>fn());};
   const fireFirstExpiry=()=>{const first=expiries.entries().next().value;if(first){expiries.delete(first[0]);first[1]();}};
   const resize=(width,height,rootOffset={})=>{
@@ -241,7 +280,7 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
     for(const listener of listeners.get('resize')??[]) listener();
   };
   const advanceTime = ms => {if (clockNow === null) throw new Error('fakeNow required'); clockNow += ms;};
-  return {sessions,selected,saved,repoConfig,calls,opened,definitions,slotEntries,tabTypes,styleTags,mount,render,unmount,settle,fireExpiry,fireFirstExpiry,resize,container,advanceTime,locale};
+  return {sessions,selected,saved,repoConfig,calls,opened,definitions,slotEntries,tabTypes,styleTags,mount,render,unmount,settle,fireIntervals,fireExpiry,fireFirstExpiry,resize,container,advanceTime,locale};
 }
 
 const matchButton = (name) => node=>node.type==='button' && node.props['aria-label']===name;
@@ -395,7 +434,7 @@ test('Non-Git workspaces open the Global tab and allow global changes without sh
   const dom=t.render(p);
   assert.equal(readVirtualDom(dom,n=>n.props?.className==='dgc-no-repo').length,1);
   assert.match(textOf(dom),/Not a git repository/);
-  assert.deepEqual(readVirtualDom(dom,n=>n.type==='button').map(n=>n.props['aria-label']),['Collapse Git commit']);
+  assert.deepEqual(readVirtualDom(dom,n=>n.type==='button').map(n=>n.props['aria-label']),['Commit settings','Collapse Git commit']);
   const tab=t.mount('sidebar.right.pane.tab');t.render(tab);await t.settle();
   t.render(tab); // the repository-less effect selects Global
   const page=t.render(tab);
@@ -585,7 +624,7 @@ test('Non-Git panel folds to crossed Git icon, drags and respects automatic hide
   t.render(p);await t.settle();
   let expanded=t.render(p);
   assert.match(textOf(expanded),/Not a git repository/);
-  assert.deepEqual(readVirtualDom(expanded,n=>n.type==='button').map(n=>n.props['aria-label']),['Collapse Git commit']);
+  assert.deepEqual(readVirtualDom(expanded,n=>n.type==='button').map(n=>n.props['aria-label']),['Commit settings','Collapse Git commit']);
   readVirtualDom(expanded,matchButton('Collapse Git commit'))[0].props.onClick({currentTarget:{closest:()=>({offsetTop:246})}});
   let compact=t.render(p);
   assert.equal(compact.props.style.top,246);
@@ -905,14 +944,14 @@ test('push follows commit, merge uses a single dual-icon button, and all three t
   await readVirtualDom(dom,matchButton('Push commits'))[0].props.onClick();
   dom=t.render(pill);
   assert.equal(readVirtualDom(dom,n=>n.props?.role==='progressbar').length,2);
-  assert.equal(readVirtualDom(dom,n=>n.type==='hr').length,1);
+  assert.equal(readVirtualDom(dom,n=>n.props?.className==='dgc-feedback-divider').length,1);
   const pushMessage=readVirtualDom(dom,n=>n.type==='div' && textOf(n)==='Push succeeded')[0];
   assert.equal(pushMessage.props.className,'dgc-result-subject','push success reuses the commit message style');
   t.advanceTime(2000);
   await readVirtualDom(dom,matchButton('Merge and delete branch'))[0].props.onClick();
   dom=t.render(pill);
   assert.equal(readVirtualDom(dom,n=>n.props?.role==='progressbar').length,3);
-  assert.equal(readVirtualDom(dom,n=>n.type==='hr').length,2);
+  assert.equal(readVirtualDom(dom,n=>n.props?.className==='dgc-feedback-divider').length,2);
   assert.match(textOf(dom),/Merged feature\/actions into trunk/);
   const mergeMessage=readVirtualDom(dom,n=>n.props?.className==='dgc-result-subject dgc-result-subject-wrap')[0];
   assert.match(textOf(mergeMessage),/Merged feature\/actions into trunk/);
@@ -922,11 +961,11 @@ test('push follows commit, merge uses a single dual-icon button, and all three t
   assert.doesNotMatch(textOf(dom),/Committed e9f98bd/);
   assert.match(textOf(dom),/Push succeeded/);
   assert.equal(readVirtualDom(dom,n=>n.props?.role==='progressbar').length,2);
-  assert.equal(readVirtualDom(dom,n=>n.type==='hr').length,1);
+  assert.equal(readVirtualDom(dom,n=>n.props?.className==='dgc-feedback-divider').length,1);
   t.fireFirstExpiry();dom=t.render(pill);
   assert.doesNotMatch(textOf(dom),/Push succeeded/);
   assert.match(textOf(dom),/Merged feature\/actions/);
-  assert.equal(readVirtualDom(dom,n=>n.type==='hr').length,0);
+  assert.equal(readVirtualDom(dom,n=>n.props?.className==='dgc-feedback-divider').length,0);
   t.unmount(pill);
 });
 
@@ -988,4 +1027,227 @@ test('default branches hide merge action and late follow-up responses do not lea
   t.selected.value='one';t.render(pill);await t.settle();
   assert.doesNotMatch(textOf(t.render(pill)),/Push succeeded/);
   t.unmount(pill);
+});
+
+test('the settings preview lists relative paths and the enabled overlay disambiguates child names', async () => {
+  const cwd = '/example/plain-directory';
+  const entries = ['apps/tool', 'other/tool', 'deep/unique'].map(relativePath => ({
+    root: cwd + '/' + relativePath, relativePath, name: relativePath.split('/').at(-1),
+  }));
+  const t = clientHarness({initial:'two',subrepositories:{[cwd]:entries}});
+  const p = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
+  t.render(p); await t.settle(); t.render(tab); await t.settle();
+  switchTab(t.render, tab, 'Repository'); await t.settle();
+  const repoSettings = t.render(tab);
+  assert.deepEqual(readVirtualDom(repoSettings,n=>n.type==='li').map(row => textOf(readVirtualDom(row, node => node.type === 'code')[0])), ['apps/tool','other/tool','deep/unique']);
+  assert.equal(readVirtualDom(t.render(p),n=>n.type==='section').length, 0);
+  const toggle=readVirtualDom(repoSettings,n=>n.type==='label'&&textOf(n).includes('Include subrepositories'))[0].children[0];
+  assert.equal(toggle.props.checked, false);
+  toggle.props.onChange({target:{checked:true}});
+  await t.settle(); t.render(p); await t.settle(); t.render(p); await t.settle();
+  const visible=t.render(p);
+  assert.deepEqual(readVirtualDom(visible,n=>n.props?.className==='dgc-repository-name').map(textOf),['apps/tool','other/tool','unique']);
+  assert.equal(readVirtualDom(visible,n=>n.props?.className==='dgc-repository-divider').length, 3);
+  assert.doesNotMatch(textOf(visible), /Not a git repository/);
+  t.unmount(tab);t.unmount(p);
+});
+
+test('inclusion toggles reuse discovery, preserve main feedback, and move the only settings button', async () => {
+  const cwd = '/example/repo-one';
+  const children = [{ root: cwd + '/child', name: 'child', relativePath: 'child' }];
+  const result = Promise.withResolvers();
+  const t = clientHarness({ subrepositories: { [cwd]: children }, commitResult: () => result.promise });
+  const p = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
+  t.render(p); await t.settle(); t.render(tab); await t.settle();
+  const refresh = async () => { await t.settle(); t.render(p); await t.settle(); return t.render(p); };
+  const settings = matchButton('Commit settings');
+  const callsFor = method => t.calls.filter(call => call.method === method).length;
+  const statusCalls = () => t.calls.filter(call => call.method === 'status' && call.payload.cwd === cwd).length;
+  const toggle = checked => readVirtualDom(t.render(tab), node => node.type === 'label' && textOf(node).includes('Include subrepositories'))[0]
+    .children[0].props.onChange({ target: { checked } });
+  const original = t.render(p);
+  assert.equal(readVirtualDom(original, settings).length, 1);
+  const commit = readVirtualDom(original, matchButton('Stage and commit all changes'))[0].props.onClick();
+  const discoveryCalls = callsFor('workspaceRepositories');
+  const beforeStatus = statusCalls();
+
+  toggle(true);
+  const grouped = await refresh();
+  assert.equal(callsFor('workspaceRepositories'), discoveryCalls, 'the toggle does not request a new scan');
+  assert.equal(statusCalls(), beforeStatus, 'the main row was not reloaded');
+  assert.equal(readVirtualDom(grouped, matchButton('Committing changes')).length, 1);
+  const bar = readVirtualDom(grouped, node => node.props?.className === 'dgc-batch-bar')[0];
+  assert.deepEqual(readVirtualDom(bar, node => node.type === 'button').map(node => node.props['aria-label']), ['Commit all repositories', 'Commit settings']);
+  assert.equal(readVirtualDom(grouped, settings).length, 1);
+  readVirtualDom(bar, settings)[0].props.onClick();
+  assert.equal(t.opened.at(-1), 'gitCommitSettings');
+
+  result.resolve({success:true,status:'success',hash:'e9f98bd',message:'test: keep feedback',additions:1,deletions:0});
+  await commit;
+  assert.equal(t.calls.filter(call => call.method === 'status' && call.payload.cwd === cwd).at(-1).payload.workspaceCwd, cwd);
+  toggle(false);
+  const ungrouped = await refresh();
+  assert.equal(callsFor('workspaceRepositories'), discoveryCalls);
+  assert.equal(statusCalls(), beforeStatus + 1, 'only the completed commit refreshed main status');
+  assert.match(textOf(ungrouped), /keep feedback/);
+  assert.equal(readVirtualDom(ungrouped, matchButton('Push commits')).length, 1);
+  assert.equal(readVirtualDom(ungrouped, settings).length, 1);
+  assert.equal(readVirtualDom(ungrouped, matchButton('Commit all repositories')).length, 0);
+  t.unmount(tab); t.unmount(p);
+});
+
+test('background inventory and status polls publish only changed values', async () => {
+  const cwd = '/example/repo-one';
+  const children = [{ root: cwd + '/child', name: 'child', relativePath: 'child' }];
+  const t = clientHarness({ fakeNow: 1000, subrepositories: { [cwd]: children }, includeSubrepositories: { [cwd]: true } });
+  const p = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
+  t.render(p); await t.settle(); t.render(tab); await t.settle(); t.render(p); await t.settle();
+  const before = [p.stateChanges, tab.stateChanges];
+  const beforeQueries = t.calls.length;
+  t.advanceTime(31000);
+  t.fireIntervals(30000); t.fireIntervals(900); await t.settle();
+  assert.deepEqual(t.calls.slice(beforeQueries).filter(call => call.method === 'workspaceRepositories').map(call => call.payload.discover), [undefined, true]);
+  assert.ok(t.calls.slice(beforeQueries).some(call => call.method === 'status'));
+  assert.deepEqual([p.stateChanges, tab.stateChanges], before);
+
+  children.push({ root: cwd + '/new-repo', name: 'new-repo', relativePath: 'new-repo' });
+  t.fireIntervals(30000); await t.settle();
+  assert.deepEqual([p.stateChanges, tab.stateChanges], before.map(count => count + 1));
+  assert.equal(readVirtualDom(t.render(p), node => node.type === 'section' && node.props['aria-label'] === 'new-repo').length, 1);
+  assert.match(textOf(t.render(tab)), /new-repo/);
+  t.unmount(tab); t.unmount(p);
+});
+
+test('only checked subrepositories are shown and batched, and the last unchecked child hides the batch button', async () => {
+  const cwd = '/example/repo-one';
+  const entries = ['area-a/tool', 'area-b/tool'].map(relativePath => ({ root: cwd + '/' + relativePath, relativePath, name: 'tool' }));
+  const t = clientHarness({ subrepositories: { [cwd]: entries }, includeSubrepositories: { [cwd]: true } });
+  const p = t.mount('shell.overlay');
+  let tab = t.mount('sidebar.right.pane.tab');
+  t.render(p); await t.settle(); t.render(tab); await t.settle();
+  const checkboxes = () => readVirtualDom(t.render(tab), node => node.type === 'li').map(row => ({
+    path: textOf(readVirtualDom(row, node => node.type === 'code')[0]),
+    input: readVirtualDom(row, node => node.type === 'input' && node.props.type === 'checkbox')[0],
+  }));
+  const names = dom => readVirtualDom(dom, node => node.props?.className === 'dgc-repository-name').map(textOf);
+  const batch = dom => readVirtualDom(dom, matchButton('Commit all repositories'));
+  const refresh = async () => { await t.settle(); t.render(p); await t.settle(); return t.render(p); };
+  assert.deepEqual(checkboxes().map(({path, input}) => [path, input.props.checked]), [['area-a/tool', true], ['area-b/tool', true]]);
+  assert.deepEqual(names(await refresh()), ['area-a/tool', 'area-b/tool']);
+
+  checkboxes()[0].input.props.onChange({ target: { checked: false } });
+  const oneSelected = await refresh();
+  assert.deepEqual(names(oneSelected), ['tool']);
+  await batch(oneSelected)[0].props.onClick();
+  assert.deepEqual(t.calls.filter(call => call.method === 'commit').map(call => call.payload.cwd), [cwd, entries[1].root]);
+
+  t.unmount(tab);
+  tab = t.mount('sidebar.right.pane.tab');
+  t.render(tab); await t.settle();
+  assert.deepEqual(checkboxes().map(({input}) => input.props.checked), [false, true]);
+  checkboxes()[1].input.props.onChange({ target: { checked: false } });
+  const noneSelected = await refresh();
+  assert.deepEqual(names(noneSelected), []);
+  assert.equal(batch(noneSelected).length, 0);
+  assert.equal(readVirtualDom(noneSelected, matchButton('Stage and commit all changes')).length, 1);
+
+  checkboxes()[0].input.props.onChange({ target: { checked: true } });
+  const reselected = await refresh();
+  assert.deepEqual(names(reselected), ['tool']);
+  assert.equal(batch(reselected).length, 1);
+  t.unmount(tab); t.unmount(p);
+});
+
+test('the batch button is hidden unless subrepositories are enabled and found', async (t) => {
+  const cwd = '/example/repo-one';
+  const child = { root: cwd + '/child', relativePath: 'child', name: 'child' };
+  const cases = [
+    { name: 'disabled with a subrepository present', enabled: false, entries: [child] },
+    { name: 'enabled with no subrepositories', enabled: true, entries: [] },
+  ];
+  for (const { name, enabled, entries } of cases) {
+    await t.test(name, async () => {
+      const h = clientHarness({ subrepositories: { [cwd]: entries }, includeSubrepositories: { [cwd]: enabled } });
+      const p = h.mount('shell.overlay');
+      h.render(p); await h.settle();
+      const dom = h.render(p);
+      assert.equal(readVirtualDom(dom, matchButton('Commit all repositories')).length, 0);
+      assert.equal(readVirtualDom(dom, matchButton('Stage and commit all changes')).length, 1);
+      h.unmount(p);
+    });
+  }
+});
+
+test('commit all starts every root before awaiting another root and reports independent outcomes', async () => {
+  const cwd='/example/repo-one';
+  const entries=['child-a','child-b'].map(name=>({root:cwd+'/'+name,name,relativePath:name}));
+  const responses=new Map([cwd,...entries.map(x=>x.root)].map(root=>[root,Promise.withResolvers()]));
+  const t=clientHarness({subrepositories:{[cwd]:entries}, includeSubrepositories:{[cwd]:true},commitResult:({cwd})=>responses.get(cwd).promise});
+  const p=t.mount('shell.overlay');
+  t.render(p);await t.settle();t.render(p);await t.settle();t.render(p);
+  const dom=t.render(p);
+  const batch=readVirtualDom(dom,matchButton('Commit all repositories'))[0];
+  const done=batch.props.onClick();
+  const commits=t.calls.filter(x=>x.method==='commit');
+  assert.deepEqual(commits.map(x=>x.payload.cwd),[cwd,...entries.map(x=>x.root)]);
+  assert.ok(commits.every(x=>x.payload.batch===true&&x.payload.workspaceCwd===cwd&&x.payload.sessionId==='one'));
+  responses.get(entries[0].root).resolve({success:true,status:'success',hash:'a1b2c3d',message:'test: finished first',additions:1,deletions:0});
+  await t.settle();
+  const first=t.render(p);
+  const child=readVirtualDom(first,n=>n.type==='section'&&n.props['aria-label']==='child-a')[0];
+  assert.match(textOf(child), /finished first/);
+  assert.equal(readVirtualDom(first,matchButton('Commit all repositories'))[0].props.disabled,true);
+  responses.get(cwd).resolve({success:false,status:'skipped'});
+  responses.get(entries[1].root).resolve({success:false,status:'failure',error:'hook rejected'});
+  await done;
+  const complete=t.render(p);
+  assert.match(textOf(complete),/Nothing to commit/);
+  const failed=readVirtualDom(complete,n=>n.type==='section'&&n.props['aria-label']==='child-b')[0];
+  assert.match(textOf(failed), /hook rejected/);
+  assert.ok(!t.calls.some(x=>['push','mergeAndDelete'].includes(x.method)));
+  t.unmount(p);
+});
+
+test('global and explicit repository settings edit one concurrency value per selected model', async ()=>{
+  const t=clientHarness({initialGlobalModel:{provider:'mock',model:'m'}});
+  const p=t.mount('shell.overlay');t.render(p);await t.settle();
+  const tab=t.mount('sidebar.right.pane.tab');t.render(tab);await t.settle();
+  const field=dom=>readVirtualDom(dom,n=>n.type==='input'&&n.props['aria-label']==='Concurrency')[0];
+  assert.equal(field(t.render(tab)),undefined,'inheriting repositories have no independent field');
+  const global=switchTab(t.render,tab,'Global');
+  assert.equal(field(global).props.value,'4');
+  field(global).props.onChange({target:{value:'2'}});
+  field(t.render(tab)).props.onBlur();
+  await t.settle();
+  const repository=switchTab(t.render,tab,'Repository');
+  namedSelect(repository,'Repository model').props.onChange({target:{value:'mock\tm'}});
+  await t.settle();
+  assert.equal(field(t.render(tab)).props.value,'2');
+  field(t.render(tab)).props.onChange({target:{value:'3'}});
+  field(t.render(tab)).props.onBlur();
+  await t.settle();
+  assert.equal(field(switchTab(t.render,tab,'Global')).props.value,'3');
+  assert.deepEqual(JSON.parse(JSON.stringify(t.saved.modelConcurrency)),{'["mock","m"]':3});
+  t.unmount(tab);t.unmount(p);
+});
+
+test('only the global settings show Retry count immediately below Concurrency', async () => {
+  const t=clientHarness({initialRepositoryModel:{provider:'mock',model:'m'}});
+  const pill=t.mount('shell.overlay'); t.render(pill); await t.settle();
+  const tab=t.mount('sidebar.right.pane.tab'); t.render(tab); await t.settle();
+  const findRetry=dom=>readVirtualDom(dom,n=>n.type==='input'&&n.props['aria-label']==='Retry count')[0];
+  assert.equal(findRetry(t.render(tab)),undefined);
+  const global=switchTab(t.render,tab,'Global');
+  const numbers=readVirtualDom(global,n=>n.type==='input'&&n.props.type==='number');
+  assert.deepEqual(numbers.map(n=>n.props['aria-label']),['Concurrency','Retry count']);
+  assert.equal(findRetry(global).props.value,'1');
+  findRetry(global).props.onChange({target:{value:''}});
+  assert.equal(findRetry(t.render(tab)).props['aria-invalid'],true);
+  findRetry(t.render(tab)).props.onBlur(); await t.settle();
+  assert.equal(t.saved.retryCount,undefined,'an empty draft is not zero');
+  findRetry(t.render(tab)).props.onChange({target:{value:'0'}});
+  findRetry(t.render(tab)).props.onBlur(); await t.settle();
+  assert.equal(t.saved.retryCount,0);
+  assert.equal(findRetry(t.render(tab)).props.value,'0');
+  t.unmount(tab);t.unmount(pill);
 });

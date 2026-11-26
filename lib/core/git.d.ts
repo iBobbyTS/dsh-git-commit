@@ -15,7 +15,7 @@ export declare function parseNumstat(raw: string): {
     binary: number;
 };
 export declare function defaultBranch(root: string): Promise<string | null>;
-export declare function visibleStatus(cwd: string): Promise<{
+export declare function visibleStatus(cwd: string, exclude?: string[]): Promise<{
     root: string;
     repo: string;
     branch: string;
@@ -30,7 +30,10 @@ export declare function visibleStatus(cwd: string): Promise<{
     stagedFiles: number;
 }>;
 /** The existing real index is never modified by building a preview. */
-export declare function preparedSnapshot(root: string, mode: 'all' | 'staged'): Promise<{
+export declare function preparedSnapshot(root: string, mode: 'all' | 'staged', checkSelection?: (selection: {
+    head: string;
+    tree: string;
+}) => void): Promise<{
     mode: "staged" | "all";
     additions: number;
     deletions: number;
@@ -42,7 +45,22 @@ export declare function preparedSnapshot(root: string, mode: 'all' | 'staged'): 
     diff: string;
     clipped: boolean;
 }>;
+/** Git reports untracked embedded worktrees as directory entries (a trailing slash). */
+export declare function untrackedWorktreeExclusions(root: string): Promise<string[]>;
 export declare function plannedMode(root: string): Promise<"staged" | "all">;
+/** Apply the already selected tree, without doing any fallible result readback. */
+export declare function writePreparedCommit(snapshot: GitSnapshot, message: string, signal?: AbortSignal): Promise<void>;
+/** Read back a Git commit that has already succeeded; safe to repeat without mutating Git. */
+export declare function readCommitResult(snapshot: GitSnapshot, message: string): Promise<{
+    success: boolean;
+    status: "success";
+    scope: "staged" | "all";
+    additions: number;
+    deletions: number;
+    message: string;
+    hash: string;
+    fullHash: string;
+}>;
 export declare function commitPrepared(snapshot: GitSnapshot, message: string): Promise<{
     success: boolean;
     status: "success";

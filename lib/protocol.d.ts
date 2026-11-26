@@ -10,7 +10,31 @@ export interface GitCommitRequest {
     /** Optional caller-supplied message; skips AI generation but preserves scope/snapshot validation. */
     message?: string;
     signal?: AbortSignal;
+    /** The including workspace's directory. The target cwd must be one of its enabled exact Git roots. */
+    workspaceCwd?: string;
+    /** For an explicit batch action; a clean target is returned as skipped. */
+    batch?: boolean;
 }
+export interface GitModelSelection {
+    provider: string;
+    model: string;
+}
+export interface GitRepositoryEntry {
+    root: string;
+    relativePath: string;
+    name: string;
+}
+export interface GitWorkspace {
+    directory: string;
+    root: string | null;
+    includeSubrepositories: boolean;
+    /** Selected children for the panel; all discovered children for a settings preview. */
+    children: GitRepositoryEntry[];
+    scanError?: string;
+}
+export declare const DEFAULT_MODEL_CONCURRENCY = 4;
+export declare const DEFAULT_RETRY_COUNT = 1;
+export declare const modelConcurrencyKey: ({ provider, model }: GitModelSelection) => string;
 /** Provider usage totals and local monotonic timings across at most two LLM calls. */
 export interface GitCommitLlmMetrics {
     calls: number;
@@ -29,7 +53,7 @@ export interface GitCommitLlmMetrics {
 }
 export interface GitCommitResult {
     success: boolean;
-    status: 'success' | 'failure';
+    status: 'success' | 'failure' | 'skipped';
     scope: 'staged' | 'all' | null;
     additions: number;
     deletions: number;
@@ -67,6 +91,14 @@ export interface GitCommitSettings {
         provider: string;
         model: string;
     } | null;
+    /** Shared limits keyed by the provider/model pair. Missing entries default to 4. */
+    modelConcurrency: Record<string, number>;
+    /** Additional attempts on commit errors; 0 disables retries. */
+    retryCount: number;
+    /** Inclusion for the current workspace directory, not inherited. */
+    includeSubrepositories: boolean;
+    /** Unchecked workspace-relative paths; missing paths are selected by default. */
+    excludedSubrepositoryPaths: string[];
     /** True for a Git working tree; false for global-only settings in ordinary directories. */
     isRepository: boolean;
     /** Canonical Git root, or null outside a repository. */
@@ -118,9 +150,17 @@ export interface GitCommitApi {
             result: GitCommitResult | null;
         } | null;
     }>;
+    /** Report the selected group; discover=true previews all children even when inclusion is disabled. */
+    workspaceRepositories(request: GitCommitRequest & {
+        discover?: boolean;
+    }): Promise<GitWorkspace>;
     settings(request?: GitCommitRequest): Promise<GitCommitSettings>;
     saveSettings(request: GitCommitRequest & {
-        patch: Partial<Pick<GitCommitSettings, 'globalInstruction' | 'repositoryInstruction' | 'inheritGlobal' | 'model' | 'repositoryModel' | 'autoHideNonGit' | 'showTokenDetails' | 'countdownColor' | 'floatingPosition'>>;
+        patch: Partial<Pick<GitCommitSettings, 'globalInstruction' | 'repositoryInstruction' | 'inheritGlobal' | 'model' | 'repositoryModel' | 'autoHideNonGit' | 'showTokenDetails' | 'countdownColor' | 'floatingPosition' | 'includeSubrepositories' | 'retryCount'>> & {
+            modelConcurrency?: Record<string, number>;
+            /** Changed workspace-relative paths only; true selects a child, false excludes it. */
+            subrepositorySelection?: Record<string, boolean>;
+        };
     }): Promise<GitCommitSettings>;
     models(): Promise<{
         models: Array<{

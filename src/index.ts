@@ -21,6 +21,7 @@ const COMMANDS = new Set([
   'status',
   'changeToken',
   'settings',
+  'workspaceRepositories',
   'saveSettings',
   'models',
   'commit',

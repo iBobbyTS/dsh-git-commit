@@ -1,5 +1,5 @@
 import type { HostContext } from '../host-contract.js';
-import type { GitCommitRequest, GitCommitResult, GitActionResult, GitCommitSettings } from '../protocol.js';
+import type { GitCommitRequest, GitCommitResult, GitActionResult, GitCommitApi, GitWorkspace } from '../protocol.js';
 import type { ModelPrompt } from './message.js';
 import type { CallRecord } from './metrics.js';
 import type { ReasoningEffortId, TokenUsage } from '@deepseek-ai/dsh-llm';
@@ -11,7 +11,8 @@ type Selection = {
     contextWindow?: number;
 };
 type Request = GitCommitRequest & {
-    patch?: Partial<GitCommitSettings>;
+    patch?: Parameters<GitCommitApi['saveSettings']>[0]['patch'];
+    discover?: boolean;
 };
 interface ServiceOptions {
     store?: InstructionStore;
@@ -46,6 +47,8 @@ export declare class GitCommitService {
         result: GitCommitResult | null;
     }>;
     commitSequence: number;
+    private readonly modelSlots;
+    private readonly scans;
     constructor(ctx: HostContext, options?: ServiceOptions);
     /**
      * Effective working directory of one Session. DSH's workingDirectory service
@@ -55,11 +58,11 @@ export declare class GitCommitService {
      */
     private sessionCwd;
     resolveCwd(request?: Request): string;
-    settingsRoot(request?: Request): Promise<string | null>;
+    private settingsScope;
+    private workspaceScan;
+    workspaceRepositories(request: Request): Promise<GitWorkspace>;
+    private operationScope;
     status(request?: Request): Promise<{
-        isRepository: boolean;
-        root: null;
-    } | {
         root: string;
         repo: string;
         branch: string;
@@ -73,6 +76,9 @@ export declare class GitCommitService {
         unknownUntrackedLines: number;
         stagedFiles: number;
         isRepository: boolean;
+    } | {
+        isRepository: boolean;
+        root: null;
     }>;
     changeToken(request?: Request): Promise<{
         token: number | null;
@@ -85,13 +91,13 @@ export declare class GitCommitService {
     settings(request?: Request): Promise<{
         isRepository: boolean;
         root: string | null;
-        globalInstruction: string;
-        repositoryInstruction: string;
-        inheritGlobal: boolean;
         model: {
             provider: string;
             model: string;
         } | null;
+        globalInstruction: string;
+        repositoryInstruction: string;
+        inheritGlobal: boolean;
         repositoryModel: {
             provider: string;
             model: string;
@@ -103,17 +109,21 @@ export declare class GitCommitService {
             right: number;
             top: number;
         } | null;
+        includeSubrepositories: boolean;
+        retryCount: number;
+        modelConcurrency: Record<string, number>;
+        excludedSubrepositoryPaths: string[];
     }>;
     saveSettings(request?: Request): Promise<{
         isRepository: boolean;
         root: string | null;
-        globalInstruction: string;
-        repositoryInstruction: string;
-        inheritGlobal: boolean;
         model: {
             provider: string;
             model: string;
         } | null;
+        globalInstruction: string;
+        repositoryInstruction: string;
+        inheritGlobal: boolean;
         repositoryModel: {
             provider: string;
             model: string;
@@ -125,6 +135,10 @@ export declare class GitCommitService {
             right: number;
             top: number;
         } | null;
+        includeSubrepositories: boolean;
+        retryCount: number;
+        modelConcurrency: Record<string, number>;
+        excludedSubrepositoryPaths: string[];
     }>;
     models(): Promise<{
         models: {
@@ -150,7 +164,8 @@ export declare class GitCommitService {
     followUp(kind: string, request: Request, operation: (root: string) => Promise<GitActionResult>): Promise<GitCommitResult | GitActionResult>;
     push(request?: Request): Promise<GitCommitResult | GitActionResult>;
     mergeAndDelete(request?: Request): Promise<GitCommitResult | GitActionResult>;
-    commitOnce(root: string, request: Request): Promise<GitCommitResult>;
+    private generateCommitMessage;
+    private commitOnce;
     close(): void;
 }
 export {};

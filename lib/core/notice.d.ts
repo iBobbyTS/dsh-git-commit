@@ -96,6 +96,7 @@ export declare class CommitNotifier {
     headMatches: typeof headMatches;
     createMessage: typeof createNoticeMessage;
     now: () => number;
+    private readonly announcements;
     constructor(ctx: HostContext, options?: NoticeOptions);
     /** The live Agent for a Session, or undefined when nothing is attached. */
     agentFor(sessionId: string): Agent | undefined;
@@ -105,11 +106,12 @@ export declare class CommitNotifier {
      * @param {string | undefined} sessionId - Requesting Session; no Session means no inbox.
      * @param {{hash: string, message: string, cwd?: string}} commit - The resulting commit.
      */
-    announce(sessionId: string | undefined, { hash, message, cwd }: {
+    announce(sessionId: string | undefined, commit: {
         hash: string;
         message: string;
         cwd?: string;
     }): Promise<void>;
+    private announceOnce;
     /**
      * Re-deliver a notice that was still pending when its Agent was disposed.
      * @param {{session: {id: string}}} agent - The freshly created Agent.

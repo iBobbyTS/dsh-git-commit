@@ -88,6 +88,117 @@ test('no staged changes are staged before model generation and survive a failed 
   }finally{service.close();}
 }));
 
+const retryModelHost = { ...ctx, llm: { ...ctx.llm,
+  resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off' }] } }),
+} };
+
+async function retryService(root, generator) {
+  const store = new InstructionStore(join(root, '.git', 'retry-settings.json'));
+  await store.save(null, { model: { provider: 'fixture', model: 'retry' } });
+  return new GitCommitService(retryModelHost, { store, generator, notifier: null });
+}
+
+test('a default retry is silent, keeps the original selection and publishes only success', { timeout: 10000 }, async () => fixture(async root => {
+  await writeFile(join(root, 'a.txt'), 'initial selection\n');
+  const retryEntered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const snapshots = [];
+  const service = await retryService(root, async snapshot => {
+    snapshots.push(snapshot);
+    if (snapshots.length === 1) {
+      await writeFile(join(root, 'a.txt'), 'edited after staging\n');
+      await writeFile(join(root, 'later.txt'), 'created during generation\n');
+      throw new Error('first temporary error');
+    }
+    retryEntered.resolve();
+    await release.promise;
+    return 'test: keep the original selection';
+  });
+  const pending = service.commit({ cwd: root });
+  try {
+    await Promise.race([retryEntered.promise, pending.then(result => assert.fail('Commit ended before retry: ' + result.error))]);
+    assert.equal((await service.settings({ cwd: root })).retryCount, 1);
+    const state = (await service.changeToken({ cwd: root })).commitState;
+    assert.equal(state.working, true);
+    assert.equal(state.result, null);
+    release.resolve();
+    const result = await pending;
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.error, undefined);
+    assert.equal(result.scope, 'all');
+    assert.equal(snapshots.length, 2);
+    assert.equal(snapshots[0], snapshots[1]);
+    assert.equal((await git(root, ['show', 'HEAD:a.txt'])), 'initial selection\n');
+    assert.equal((await git(root, ['ls-tree', '--name-only', 'HEAD'])).trim(), 'a.txt');
+    assert.equal((await git(root, ['rev-list', '--count', 'HEAD'])).trim(), '2');
+    assert.deepEqual((await service.changeToken({ cwd: root })).commitState, { id: state.id, working: false, result });
+  } finally { release.resolve(); await pending; service.close(); }
+}));
+
+test('configured retries expose only the last error and zero disables retrying', async () => fixture(async root => {
+  await writeFile(join(root, 'a.txt'), 'ready\n');
+  let calls = 0;
+  const service = await retryService(root, async () => { throw new Error('failure ' + ++calls); });
+  try {
+    await service.saveSettings({ cwd: root, patch: { retryCount: 2 } });
+    assert.equal((await service.settings()).retryCount, 2);
+    for (const retryCount of [-1, 1.5, '2'])
+      await assert.rejects(service.saveSettings({ patch: { retryCount } }), /nonnegative safe integer/);
+    const failed = await service.commit({ cwd: root });
+    assert.equal(calls, 3);
+    assert.equal(failed.error, 'failure 3');
+    await service.saveSettings({ patch: { retryCount: 0 } });
+    assert.equal((await service.settings({ cwd: root })).retryCount, 0);
+    assert.equal((await service.commit({ cwd: root })).error, 'failure 4');
+    assert.equal(calls, 4);
+    assert.equal((await git(root, ['rev-list', '--count', 'HEAD'])).trim(), '1');
+  } finally { service.close(); }
+}));
+
+test('a transient Git hook error retries the same commit without regenerating the message', async () => fixture(async root => {
+  await writeFile(join(root, 'a.txt'), 'hook recovery\n');
+  await writeFile(join(root, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nif [ ! -f .git/first-hook-attempt ]; then\n  touch .git/first-hook-attempt\n  echo first-hook-failure >&2\n  exit 1\nfi\n', { mode: 0o755 });
+  let generations = 0;
+  const service = await retryService(root, async () => { generations++; return 'test: recover from hook error'; });
+  try {
+    const result = await service.commit({ cwd: root });
+    assert.equal(result.success, true, result.error);
+    assert.equal(generations, 1);
+    assert.equal(result.error, undefined);
+    assert.equal((await git(root, ['rev-list', '--count', 'HEAD'])).trim(), '2');
+  } finally { service.close(); }
+}));
+
+test('retry will not commit a replacement index left by a failed hook', async () => fixture(async root => {
+  await writeFile(join(root, 'a.txt'), 'original selection\n');
+  await writeFile(join(root, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nprintf "%s\\n" "hook replaced the index" > a.txt\ngit add a.txt\nexit 1\n', { mode: 0o755 });
+  const service = await retryService(root, async () => assert.fail('a supplied message never uses a model'));
+  try {
+    const result = await service.commit({ cwd: root, message: 'test: do not write a changed index' });
+    assert.equal(result.success, false);
+    assert.match(result.error, /Git index changed/);
+    assert.equal((await git(root, ['rev-list', '--count', 'HEAD'])).trim(), '1');
+    assert.match(await git(root, ['show', ':a.txt']), /hook replaced the index/);
+  } finally { service.close(); }
+}));
+
+test('an aborted execution does not launch a retry', async () => fixture(async root => {
+  await writeFile(join(root, 'a.txt'), 'ready\n');
+  let calls = 0;
+  const abort = new AbortController();
+  const service = await retryService(root, async () => {
+    calls++;
+    abort.abort(new Error('cancelled'));
+    abort.signal.throwIfAborted();
+  });
+  try {
+    const result = await service.commit({ cwd: root, signal: abort.signal });
+    assert.equal(result.error, 'cancelled');
+    assert.equal(calls, 1);
+    assert.equal((await git(root, ['rev-list', '--count', 'HEAD'])).trim(), '1');
+  } finally { service.close(); }
+}));
+
 test('snapshot preparation does not mutate index, and rejects worktree changes', async()=>fixture(async root=>{
   await writeFile(join(root,'a.txt'),'one\nchanged\n');
   const snapshot=await preparedSnapshot(root,'all');
@@ -272,7 +383,7 @@ test('non-Git workspaces expose a neutral status and editable global settings wi
     assert.deepEqual(await service.changeToken({cwd}),{token:null,commitState:null});
     assert.deepEqual(await service.settings({cwd}),{
       globalInstruction:'',repositoryInstruction:'',inheritGlobal:true,model:null,repositoryModel:null,autoHideNonGit:false,showTokenDetails:false,countdownColor:'#f59e0b',floatingPosition:null,
-      isRepository:false,root:null,
+      isRepository:false,root:null,includeSubrepositories:false,excludedSubrepositoryPaths:[],modelConcurrency:{},retryCount:1,
     });
     const saved=await service.saveSettings({cwd,patch:{globalInstruction:'No scope',model:{provider:'mock',model:'x'}}});
     assert.equal(saved.isRepository,false);
@@ -679,21 +790,25 @@ test('floating position persists globally, validates coordinates and remains bac
   }finally{await rm(base,{recursive:true,force:true});}
 });
 
-test('concurrent commit callers share the same result and publish progress',async()=>fixture(async root=>{
+test('concurrent commit callers share the same result and publish progress',{ timeout: 10000 },async()=>fixture(async root=>{
   await writeFile(join(root,'a.txt'),'one\nshared\n');
   const store=new InstructionStore(join(root,'.git','settings.json'));
   let release;
   let starts=0;
+  const started=Promise.withResolvers();
   const pause=new Promise(resolve=>{release=resolve;});
   const service=new GitCommitService({ ...ctx, llm:{...ctx.llm,listProviders:()=>[{id:'mock',name:'Mock'}],listModels:async()=>[{provider:'mock',id:'m1',name:'M1'}],resolveModelInfo:async()=>({reasoning:{efforts:[{id:'off'}]}})} },{store,generator:async()=>{
     starts++;
+    started.resolve();
     await pause;
     return 'fix: shared commit';
   }});
   try {
     const first=service.commit({cwd:root});
     const second=service.commit({cwd:root});
-    for(let n=0;n<25&&!starts;n++)await new Promise(resolve=>setTimeout(resolve,5));
+    await Promise.race([started.promise, first.then(result => {
+      assert.fail('Commit ended before entering generation: ' + result.error);
+    })]);
     assert.equal(starts,1);
     const state=await service.changeToken({cwd:root});
     assert.equal(state.commitState.working,true);

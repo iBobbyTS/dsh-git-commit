@@ -136,6 +136,23 @@ test('announce injects a notice message and records it as pending', async () => 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('simultaneous commit results keep one pending notice per session', async () => {
+  const dir = await tempDir();
+  try {
+    const store = new PendingNoticeStore(join(dir, 'notices.json'));
+    const agent = fakeAgent('session-1', '/repo');
+    const notifier = new CommitNotifier(fakeCtx(new Map([['session-1', agent]])), { store });
+    await Promise.all([
+      notifier.announce('session-1', { hash: 'abc1234', message: 'test: first', cwd: '/repo' }),
+      notifier.announce('session-1', { hash: 'def5678', message: 'test: second', cwd: '/repo/child' }),
+    ]);
+    assert.equal(agent.injected.length, 2);
+    assert.deepEqual(agent.removed, [agent.injected[0].id]);
+    assert.equal(store.peek('session-1').messageId, agent.injected[1].id);
+    assert.equal(store.peek('session-1').cwd, '/repo/child');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('announce without a live Agent stays pending and is replayed once the Session reopens', async () => {
   await repoFixture(async root => {
     const dir = await tempDir();

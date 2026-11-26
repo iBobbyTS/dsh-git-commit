@@ -39,7 +39,7 @@ export async function repoRoot(cwd: unknown) {
   if (typeof cwd !== 'string' || !cwd.trim())
     throw new Error('A repository directory is required')
   const candidate = await realpath(resolve(cwd))
-  return (await git(candidate, ['rev-parse', '--show-toplevel'])).trim()
+  return (await git(candidate, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '')
 }
 
 /** Return null for an existing directory outside a Git working tree. Other errors are real failures. */
@@ -93,9 +93,9 @@ export function parseNumstat(raw: string) {
   return { additions, deletions, binary }
 }
 
-async function untrackedStats(root: string) {
+async function untrackedStats(root: string, paths: string[]) {
   const names = (
-    await git(root, ['ls-files', '--others', '--exclude-standard', '-z'])
+    await git(root, ['ls-files', '--others', '--exclude-standard', '-z', ...paths])
   )
     .split('\0')
     .filter(Boolean)
@@ -130,14 +130,15 @@ export async function defaultBranch(root: string) {
   }
 }
 
-export async function visibleStatus(cwd: string) {
+export async function visibleStatus(cwd: string, exclude: string[] = []) {
   const root = await repoRoot(cwd)
+  const paths = exclude.length ? ['--', '.', ...exclude] : []
   const head = await headSha(root)
   let tracked
   if (head === EMPTY) {
     const [staged, unstaged] = await Promise.all([
       git(root, ['diff', '--cached', '--numstat', '-z']),
-      git(root, ['diff', '--numstat', '-z']),
+      git(root, ['diff', '--numstat', '-z', ...paths]),
     ])
     const a = parseNumstat(staged),
       b = parseNumstat(unstaged)
@@ -147,9 +148,14 @@ export async function visibleStatus(cwd: string) {
       binary: a.binary + b.binary,
     }
   } else {
-    tracked = parseNumstat(await git(root, ['diff', 'HEAD', '--numstat', '-z']))
+    tracked = parseNumstat(await git(root, ['diff', 'HEAD', '--numstat', '-z', ...paths]))
   }
-  const untracked = await untrackedStats(root)
+  // Explicitly staged paths remain part of a staged-only commit, even if normally excluded.
+  if (paths.length && head !== EMPTY) {
+    const staged = await git(root, ['diff', '--cached', '--numstat', '-z'])
+    if (staged) tracked = parseNumstat(staged)
+  }
+  const untracked = await untrackedStats(root, paths)
   const staged = (await git(root, ['diff', '--cached', '--name-only', '-z']))
     .split('\0')
     .filter(Boolean).length
@@ -177,7 +183,11 @@ export async function visibleStatus(cwd: string) {
 }
 
 /** The existing real index is never modified by building a preview. */
-export async function preparedSnapshot(root: string, mode: 'all' | 'staged') {
+export async function preparedSnapshot(
+  root: string,
+  mode: 'all' | 'staged',
+  checkSelection?: (selection: { head: string; tree: string }) => void,
+) {
   const head = await headSha(root)
   let temp
   let env = {}
@@ -193,6 +203,7 @@ export async function preparedSnapshot(root: string, mode: 'all' | 'staged') {
       await git(root, ['add', '-A', '--', '.'], { env, timeout: 180000 })
     }
     const tree = (await git(root, ['write-tree'], { env })).trim()
+    checkSelection?.({ head, tree })
     const [pathsRaw, numstatRaw] = await Promise.all([
       git(root, ['diff', '--cached', '--name-only', '-z'], { env }),
       git(root, ['diff', '--cached', '--numstat', '-z'], { env }),
@@ -218,12 +229,20 @@ export async function preparedSnapshot(root: string, mode: 'all' | 'staged') {
   }
 }
 
+/** Git reports untracked embedded worktrees as directory entries (a trailing slash). */
+export async function untrackedWorktreeExclusions(root: string) {
+  const raw = await git(root, ['ls-files', '--others', '--exclude-standard', '-z'])
+  return raw.split('\0').filter((name) => name.endsWith('/'))
+    .map((name) => ':(top,exclude,literal)' + name.slice(0, -1))
+}
+
 export async function plannedMode(root: string) {
   const names = await git(root, ['diff', '--cached', '--name-only', '-z'])
   return names.length ? 'staged' : 'all'
 }
 
-export async function commitPrepared(snapshot: GitSnapshot, message: string) {
+/** Apply the already selected tree, without doing any fallible result readback. */
+export async function writePreparedCommit(snapshot: GitSnapshot, message: string, signal?: AbortSignal) {
   const { root, mode, tree, head } = snapshot
   if ((await headSha(root)) !== head)
     throw new Error('HEAD moved while the commit message was generated')
@@ -242,10 +261,16 @@ export async function commitPrepared(snapshot: GitSnapshot, message: string) {
     throw new Error('Git index changed while the commit was being prepared')
   if ((await headSha(root)) !== head)
     throw new Error('HEAD moved before committing')
+  signal?.throwIfAborted()
   await git(root, ['commit', '-m', message], { timeout: 180000 })
+}
+
+/** Read back a Git commit that has already succeeded; safe to repeat without mutating Git. */
+export async function readCommitResult(snapshot: GitSnapshot, message: string) {
+  const { root, mode } = snapshot
   const hash = (await git(root, ['rev-parse', 'HEAD'])).trim()
   const actualMessage = (
-    await git(root, ['log', '-1', '--format=%B']).catch(() => message)
+    await git(root, ['log', '-1', '--format=%B', hash]).catch(() => message)
   ).trim()
   const rawStats = await git(root, [
     'show',
@@ -253,7 +278,7 @@ export async function commitPrepared(snapshot: GitSnapshot, message: string) {
     '--numstat',
     '-z',
     '--format=',
-    'HEAD',
+    hash,
   ]).catch(() => null)
   const stats =
     rawStats === null
@@ -269,6 +294,11 @@ export async function commitPrepared(snapshot: GitSnapshot, message: string) {
     hash: hash.slice(0, 7),
     fullHash: hash,
   }
+}
+
+export async function commitPrepared(snapshot: GitSnapshot, message: string) {
+  await writePreparedCommit(snapshot, message)
+  return readCommitResult(snapshot, message)
 }
 
 export { EMPTY as UNBORN_HEAD }

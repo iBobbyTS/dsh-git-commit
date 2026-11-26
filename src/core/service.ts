@@ -1,9 +1,12 @@
 import type { HostContext } from '../host-contract.js'
+import { realpath } from 'node:fs/promises'
+import { DEFAULT_MODEL_CONCURRENCY, DEFAULT_RETRY_COUNT, modelConcurrencyKey } from '../protocol.js'
 import type {
   GitCommitRequest,
   GitCommitResult,
   GitActionResult,
-  GitCommitSettings,
+  GitCommitApi,
+  GitWorkspace,
 } from '../protocol.js'
 import type { ModelPrompt } from './message.js'
 import type { CallRecord } from './metrics.js'
@@ -16,7 +19,7 @@ type Selection = {
   decisionReasoningEffort?: ReasoningEffortId
   contextWindow?: number
 }
-type Request = GitCommitRequest & { patch?: Partial<GitCommitSettings> }
+type Request = GitCommitRequest & { patch?: Parameters<GitCommitApi['saveSettings']>[0]['patch']; discover?: boolean }
 interface ServiceOptions {
   store?: InstructionStore
   watcher?: RepoWatcher
@@ -35,7 +38,11 @@ import {
   visibleStatus,
   plannedMode,
   preparedSnapshot,
-  commitPrepared,
+  writePreparedCommit,
+  readCommitResult,
+  headSha,
+  type GitSnapshot,
+  untrackedWorktreeExclusions,
   git,
 } from './git.js'
 import { InstructionStore } from './store.js'
@@ -44,6 +51,8 @@ import { generateMessage, reasoningSelection, cleanMessage } from './message.js'
 import { summarizeLlmCalls } from './metrics.js'
 import { CommitNotifier } from './notice.js'
 import { pushBranch, mergeAndDeleteBranch } from './actions.js'
+import { scanWorkspace, nestedPathspecs, type WorkspaceScan } from './workspace.js'
+import { ModelConcurrency } from './model-concurrency.js'
 
 const failure = (
   error: unknown,
@@ -80,6 +89,8 @@ export class GitCommitService {
     { id: number; working: boolean; result: GitCommitResult | null }
   >
   declare commitSequence: number
+  private readonly modelSlots = new ModelConcurrency()
+  private readonly scans = new Map<string, { value: Promise<WorkspaceScan>; readyAt: number | null }>()
 
   constructor(ctx: HostContext, options: ServiceOptions = {}) {
     this.ctx = ctx
@@ -129,16 +140,78 @@ export class GitCommitService {
   }
   // Settings remain available without a repository (and without an active Session).
   // Global edits are scoped to the Host settings file; no synthetic repo is created.
-  async settingsRoot(request?: Request) {
-    const cwd =
-      request?.cwd ??
-      request?.repositoryPath ??
-      (typeof request?.sessionId === 'string'
-        ? this.sessionCwd(request.sessionId)
-        : undefined)
-    return repoRootOrNull(cwd)
+  private async settingsScope(request?: Request) {
+    const cwd = request?.cwd ?? request?.repositoryPath ??
+      (typeof request?.sessionId === 'string' ? this.sessionCwd(request.sessionId) : undefined)
+    const directory = typeof cwd === 'string' && cwd.trim() ? await realpath(cwd) : null
+    return { directory, root: await repoRootOrNull(directory) }
   }
-  async status(request?: Request) {
+  private workspaceScan(directory: string, fresh = false) {
+    const existing = this.scans.get(directory)
+    if (existing && (existing.readyAt === null || (!fresh && Date.now() - existing.readyAt < 4000)))
+      return existing.value
+    const entry = { value: scanWorkspace(directory), readyAt: null as number | null }
+    this.scans.set(directory, entry)
+    // Keep recent scan results bounded; retain in-flight entries for coalescing.
+    for (const [path, scan] of this.scans) {
+      if (path !== directory && scan.readyAt !== null && (this.scans.size > 16 || Date.now() - scan.readyAt >= 4000))
+        this.scans.delete(path)
+    }
+    void entry.value.then(() => { entry.readyAt = Date.now() }, () => {
+      if (this.scans.get(directory) === entry) this.scans.delete(directory)
+    })
+    return entry.value
+  }
+  async workspaceRepositories(request: Request): Promise<GitWorkspace> {
+    const directory = await realpath(this.resolveCwd(request))
+    const [root, settings] = await Promise.all([
+      repoRootOrNull(directory), this.store.get(null, { directory }),
+    ])
+    const includeSubrepositories = settings.includeSubrepositories
+    const scan = includeSubrepositories || request.discover === true
+      ? await this.workspaceScan(directory)
+      : null
+    const discovered = scan?.children ?? []
+    const excluded = new Set(settings.excludedSubrepositoryPaths)
+    return {
+      directory, root, includeSubrepositories,
+      children: request.discover === true ? discovered : discovered.filter((child) => !excluded.has(child.relativePath)),
+      ...(scan?.error ? { scanError: scan.error } : {}),
+    }
+  }
+  private async operationScope(request: Request, fresh = true) {
+    const cwd = this.resolveCwd(request)
+    if (request.workspaceCwd === undefined)
+      return { root: await repoRoot(cwd), parentRoot: null, exclude: null }
+    if (typeof request.workspaceCwd !== 'string' || !request.workspaceCwd.trim())
+      throw new Error('Invalid including workspace directory')
+    const [directory, target] = await Promise.all([realpath(request.workspaceCwd), realpath(cwd)])
+    const [primary, settings] = await Promise.all([
+      repoRootOrNull(directory), this.store.get(null, { directory }),
+    ])
+    if (!settings.includeSubrepositories) throw new Error('Subrepositories are not enabled for this workspace')
+    const primaryDirectory = primary === null ? null : await realpath(primary)
+    const scan = await this.workspaceScan(directory, fresh)
+    if (target !== primaryDirectory) {
+      const child = scan.children.find((entry) => entry.root === target)
+      if (!child) throw new Error('Target is no longer a repository in this workspace')
+      if (settings.excludedSubrepositoryPaths.includes(child.relativePath))
+        throw new Error('Subrepository is not selected for this workspace')
+    }
+    const root = await repoRoot(target)
+    if (await realpath(root) !== target)
+      throw new Error('Target is no longer an exact Git root')
+    return {
+      root,
+      parentRoot: target === primaryDirectory ? null : primary,
+      exclude: nestedPathspecs(target, scan.boundaries),
+    }
+  }
+  async status(request: Request = {}) {
+    if (request.workspaceCwd !== undefined) {
+      const { root, exclude } = await this.operationScope(request, false)
+      return { isRepository: true, ...(await visibleStatus(root, exclude ?? [])) }
+    }
     const root = await repoRootOrNull(this.resolveCwd(request))
     if (root === null) return { isRepository: false, root: null }
     return { isRepository: true, ...(await visibleStatus(root)) }
@@ -151,15 +224,15 @@ export class GitCommitService {
     }
   }
   async settings(request?: Request) {
-    const root = await this.settingsRoot(request)
+    const { root, directory } = await this.settingsScope(request)
     return {
-      ...(await this.store.get(root)),
+      ...(await this.store.get(root, { directory })),
       isRepository: root !== null,
       root,
     }
   }
   async saveSettings(request?: Request) {
-    const root = await this.settingsRoot(request)
+    const { root, directory } = await this.settingsScope(request)
     // Both selectors use the same DSH model catalog, with independent scopes.
     for (const key of ['model', 'repositoryModel'] as const) {
       if (request?.patch?.[key]) {
@@ -169,11 +242,12 @@ export class GitCommitService {
         )
       }
     }
-    return {
-      ...(await this.store.save(root, request?.patch)),
-      isRepository: root !== null,
-      root,
+    const settings = await this.store.save(root, request?.patch, directory)
+    if (request?.patch?.modelConcurrency) {
+      for (const key of Object.keys(request.patch.modelConcurrency))
+        this.modelSlots.setLimit(key, settings.modelConcurrency[key])
     }
+    return { ...settings, isRepository: root !== null, root }
   }
   async models() {
     const providers = this.ctx.llm.listProviders()
@@ -327,12 +401,13 @@ export class GitCommitService {
       .join('')
   }
   async commit(request: Request = {}) {
-    let root
+    let target
     try {
-      root = await repoRoot(this.resolveCwd(request))
+      target = await this.operationScope(request)
     } catch (error) {
       return failure(error)
     }
+    const { root } = target
     // Concurrent GUI / plugin requests join the same operation, never queue a second commit.
     const current = this.inflight.get(root)
     if (current)
@@ -343,7 +418,7 @@ export class GitCommitService {
     const id = ++this.commitSequence
     this.commitStates.set(root, { id, working: true, result: null })
     const execute = Promise.resolve()
-      .then(() => this.commitOnce(root, request))
+      .then(() => this.commitOnce(target, request))
       .catch((error) => failure(error))
       .then((result) => {
         this.commitStates.set(root, { id, working: false, result })
@@ -365,7 +440,7 @@ export class GitCommitService {
   ) {
     let root
     try {
-      root = await repoRoot(this.resolveCwd(request))
+      root = (await this.operationScope(request)).root
     } catch (error) {
       return failure(error)
     }
@@ -393,70 +468,109 @@ export class GitCommitService {
   mergeAndDelete(request: Request = {}) {
     return this.followUp('mergeAndDelete', request, mergeAndDeleteBranch)
   }
-  async commitOnce(root: string, request: Request): Promise<GitCommitResult> {
+  private async generateCommitMessage(snapshot: GitSnapshot, parentRoot: string | null, request: Request) {
+    const calls: CallRecord[] = []
+    const sessionId = sessionRoutingId(request.sessionId)
+    const settings = await this.store.get(snapshot.root, { parentRoot })
+    const selection = await this.chosenModel(settings)
+    const recent = await git(snapshot.root, ['log', '-5', '--pretty=format:%s']).catch(() => '')
+    const key = modelConcurrencyKey(selection)
+    const limits = (await this.store.get(null)).modelConcurrency
+    const message = await this.modelSlots.run(
+      key,
+      limits[key] ?? DEFAULT_MODEL_CONCURRENCY,
+      request.signal,
+      () => this.generator(
+        snapshot,
+        settings,
+        (values) => this.ask({ ...values, sessionId }, selection, request.signal, calls),
+        {
+          history: recent.split('\n').filter(Boolean),
+          decisionReasoningEffort: selection.decisionReasoningEffort,
+          generationReasoningEffort: selection.reasoningEffort,
+          contextWindow: selection.contextWindow,
+        },
+      ),
+    )
+    return { message, calls }
+  }
+
+  private async commitOnce(
+    { root, parentRoot, exclude }: Awaited<ReturnType<GitCommitService['operationScope']>>,
+    request: Request,
+  ): Promise<GitCommitResult> {
     const operationStartedAt = performance.now()
-    const llmCalls: CallRecord[] = []
-    const sessionId = sessionRoutingId(request?.sessionId)
+    const policy = await this.store.get(null).catch(() => null)
+    const retries = policy?.retryCount ?? DEFAULT_RETRY_COUNT
     let scope: GitCommitResult['scope'] = null
-    try {
-      scope = await plannedMode(root)
-      // Only when the real index has no staged changes: stage the entire working
-      // tree BEFORE any model calls. A later generation failure leaves the index
-      // staged so the user can inspect or retry the same exact selection.
-      if (scope === 'all')
-        await git(root, ['add', '-A', '--', '.'], { timeout: 180000 })
-      const snapshot = await preparedSnapshot(root, 'staged')
-      if (!snapshot.paths.length) return failure('Nothing to commit', scope)
-      let message
-      if (request.message !== undefined) message = cleanMessage(request.message)
-      else {
-        const settings = await this.store.get(root)
-        const selection = await this.chosenModel(settings)
-        const recent = await git(root, [
-          'log',
-          '-5',
-          '--pretty=format:%s',
-        ]).catch(() => '')
-        message = await this.generator(
-          snapshot,
-          settings,
-          (values) =>
-            this.ask(
-              { ...values, sessionId },
-              selection,
-              request.signal,
-              llmCalls,
-            ),
-          {
-            history: recent.split('\n').filter(Boolean),
-            decisionReasoningEffort: selection.decisionReasoningEffort,
-            generationReasoningEffort: selection.reasoningEffort,
-            contextWindow: selection.contextWindow,
-          },
-        )
+    let originalHead: string | undefined
+    let originalTree: string | undefined
+    let stagingAttempted = false
+    let staged = false
+    let snapshot: GitSnapshot | undefined
+    let message: string | undefined
+    let calls: CallRecord[] = []
+    let committed = false
+
+    // Keep the per-root lock and the original Git selection across all attempts.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (!committed) request.signal?.throwIfAborted()
+        if ((attempt > 0 || exclude !== null) && await repoRoot(root) !== root)
+          throw new Error('Target is no longer an exact Git root')
+
+        originalHead ??= await headSha(root)
+        scope ??= await plannedMode(root)
+        if (scope === 'all' && !staged) {
+          // Do not expand a newly staged index after a failed or uncertain git add.
+          if (stagingAttempted && ((await headSha(root)) !== originalHead || (await plannedMode(root)) !== 'all'))
+            throw new Error('HEAD or index changed after the staging attempt')
+          const exclusions = exclude === null ? [] :
+            Array.from(new Set([...exclude, ...await untrackedWorktreeExclusions(root)]))
+          request.signal?.throwIfAborted()
+          stagingAttempted = true
+          await git(root, ['add', '-A', '--', '.', ...exclusions], { timeout: 180000 })
+          staged = true
+        }
+
+        snapshot ??= await preparedSnapshot(root, 'staged', ({ head, tree }) => {
+          if (head !== originalHead) throw new Error('HEAD moved while the commit was being prepared')
+          if (originalTree !== undefined && tree !== originalTree)
+            throw new Error('Git index changed while the commit was being prepared')
+          originalTree = tree
+        })
+        if (!snapshot.paths.length) {
+          const empty = failure('Nothing to commit', scope)
+          return request.batch === true ? { ...empty, status: 'skipped' } : empty
+        }
+
+        if (message === undefined) {
+          if (request.message !== undefined) message = cleanMessage(request.message)
+          else ({ message, calls } = await this.generateCommitMessage(snapshot, parentRoot, request))
+        }
+        if (!committed) {
+          if (exclude !== null && await repoRoot(root) !== root)
+            throw new Error('Target is no longer an exact Git root')
+          await writePreparedCommit(snapshot, message, request.signal)
+          committed = true
+        }
+        const result = await readCommitResult(snapshot, message)
+        // Delivery remains advisory and occurs only once, after successful readback.
+        await this.notifier?.announce(request.sessionId, { hash: result.hash, message: result.message, cwd: root }).catch(() => {})
+        return {
+          ...result,
+          scope,
+          ...(calls.length ? { llm: summarizeLlmCalls(calls)! } : {}),
+          totalDurationMs: Math.max(0, performance.now() - operationStartedAt),
+        }
+      } catch (error) {
+        if (attempt >= retries || request.signal?.aborted) return failure(error, scope)
       }
-      const result = await commitPrepared(snapshot, message)
-      // Advisory only: a notice failure must never turn a completed commit into a reported failure.
-      if (this.notifier) {
-        await this.notifier
-          .announce(request.sessionId, {
-            hash: result.hash,
-            message: result.message,
-            cwd: root,
-          })
-          .catch(() => {})
-      }
-      return {
-        ...result,
-        scope,
-        ...(llmCalls.length ? { llm: summarizeLlmCalls(llmCalls)! } : {}),
-        totalDurationMs: Math.max(0, performance.now() - operationStartedAt),
-      }
-    } catch (error) {
-      return failure(error, scope)
     }
   }
   close() {
+    this.modelSlots.close()
+    this.scans.clear()
     this.watcher.close()
   }
 }

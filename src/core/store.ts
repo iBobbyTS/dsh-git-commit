@@ -1,9 +1,10 @@
 import { details } from './errors.js'
-import type { GitCommitSettings } from '../protocol.js'
+import { DEFAULT_RETRY_COUNT, modelConcurrencyKey, type GitCommitSettings } from '../protocol.js'
 type Stored = {
   version: number
   global: Record<string, unknown>
   repositories: Record<string, Record<string, unknown>>
+  workspaces: Record<string, unknown>
 }
 /** Host-owned settings. Global and repository scopes are stored outside Git. */
 import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
@@ -40,15 +41,28 @@ const defaults = (): Stored => ({
   global: {
     instruction: '',
     model: null,
+    retryCount: DEFAULT_RETRY_COUNT,
     autoHideNonGit: false,
     showTokenDetails: false,
     countdownColor: DEFAULT_COUNTDOWN_COLOR,
     floatingPosition: null,
   },
   repositories: {},
+  workspaces: {},
 })
 const plain = (x: unknown): x is Record<string, unknown> =>
   x !== null && typeof x === 'object' && !Array.isArray(x)
+const isSubrepositoryPath = (value: unknown): value is string =>
+  typeof value === 'string' && !value.includes('\0') &&
+  value.split('/').every((part) => part && part !== '.' && part !== '..')
+
+const workspaceSettings = (value: unknown) => ({
+  includeSubrepositories: value === true || (plain(value) && value.includeSubrepositories === true),
+  excludedSubrepositoryPaths: plain(value) && Array.isArray(value.excludedSubrepositoryPaths)
+    ? value.excludedSubrepositoryPaths.filter(isSubrepositoryPath)
+    : [],
+})
+
 const string = (value: unknown, field: string, limit = 12000) => {
   if (typeof value !== 'string' || value.length > limit)
     throw new Error(`${field} must be a string of at most ${limit} characters`)
@@ -79,6 +93,35 @@ const checkedModel = (value: unknown, key: string) => {
   }
 }
 
+function validRetryCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function validLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+}
+
+function modelLimits(value: unknown, strict = false) {
+  if (!plain(value)) {
+    if (strict) throw new Error('modelConcurrency must be a provider/model limit map')
+    return {}
+  }
+  const entries: [string, number][] = []
+  for (const [key, limit] of Object.entries(value)) {
+    let valid = false
+    try {
+      const pair: unknown = JSON.parse(key)
+      if (Array.isArray(pair) && pair.length === 2) {
+        const selection = checkedModel({ provider: pair[0], model: pair[1] }, 'concurrency model')
+        valid = selection !== null && modelConcurrencyKey(selection) === key
+      }
+    } catch { /* Reject malformed input; ignore invalid entries in old/on-disk data. */ }
+    if (valid && validLimit(limit)) entries.push([key, limit])
+    else if (strict) throw new Error('Each model concurrency limit must be a positive safe integer for a provider/model pair')
+  }
+  return Object.fromEntries(entries)
+}
+
 export class InstructionStore {
   declare path: string
   declare writes: Promise<unknown>
@@ -97,6 +140,7 @@ export class InstructionStore {
         repositories: plain(data.repositories)
           ? (data.repositories as Stored['repositories'])
           : {},
+        workspaces: plain(data.workspaces) ? data.workspaces : {},
       }
     } catch (error) {
       if (details(error).code === 'ENOENT') return defaults()
@@ -105,14 +149,18 @@ export class InstructionStore {
   }
   async get(
     root: string | null,
+    { directory = root, parentRoot = null }: { directory?: string | null; parentRoot?: string | null } = {},
   ): Promise<Omit<GitCommitSettings, 'isRepository' | 'root'>> {
     const data = await this.read()
     const repo =
       typeof root === 'string' && plain(data.repositories[root])
         ? data.repositories[root]
         : {}
+    const parent = parentRoot !== null && plain(data.repositories[parentRoot])
+      ? data.repositories[parentRoot]
+      : {}
     const model = storedModel(data.global?.model)
-    const repositoryModel = storedModel(repo.model)
+    const repositoryModel = storedModel(repo.model) ?? storedModel(parent.model)
     return {
       globalInstruction:
         typeof data.global?.instruction === 'string'
@@ -128,13 +176,20 @@ export class InstructionStore {
           }
         : null,
       repositoryInstruction:
-        typeof repo.instruction === 'string' ? repo.instruction : '',
-      inheritGlobal: repo.inheritGlobal !== false,
+        typeof repo.instruction === 'string' && repo.instruction.trim()
+          ? repo.instruction
+          : typeof parent.instruction === 'string' ? parent.instruction : '',
+      inheritGlobal: typeof repo.inheritGlobal === 'boolean'
+        ? repo.inheritGlobal
+        : parent.inheritGlobal !== false,
       model,
       repositoryModel,
+      modelConcurrency: modelLimits(data.global.modelConcurrency),
+      retryCount: validRetryCount(data.global.retryCount) ? data.global.retryCount : DEFAULT_RETRY_COUNT,
+      ...workspaceSettings(directory === null ? undefined : data.workspaces[directory]),
     }
   }
-  async save(root: string | null, patch: unknown) {
+  async save(root: string | null, patch: unknown, directory = root) {
     const allowed = [
       'globalInstruction',
       'repositoryInstruction',
@@ -145,6 +200,10 @@ export class InstructionStore {
       'showTokenDetails',
       'countdownColor',
       'floatingPosition',
+      'includeSubrepositories',
+      'subrepositorySelection',
+      'modelConcurrency',
+      'retryCount',
     ]
     if (
       !plain(patch) ||
@@ -219,6 +278,37 @@ export class InstructionStore {
           throw new Error('inheritGlobal must be a boolean')
         current.inheritGlobal = patch.inheritGlobal
       }
+      if ('includeSubrepositories' in patch || 'subrepositorySelection' in patch) {
+        if (!directory) throw new Error('Subrepository settings require a workspace directory')
+        const workspace = workspaceSettings(data.workspaces[directory])
+        if ('includeSubrepositories' in patch) {
+          if (typeof patch.includeSubrepositories !== 'boolean')
+            throw new Error('includeSubrepositories must be a boolean')
+          workspace.includeSubrepositories = patch.includeSubrepositories
+        }
+        if ('subrepositorySelection' in patch) {
+          if (!plain(patch.subrepositorySelection))
+            throw new Error('subrepositorySelection must be a workspace-relative path to boolean map')
+          const excluded = new Set(workspace.excludedSubrepositoryPaths)
+          for (const [path, selected] of Object.entries(patch.subrepositorySelection)) {
+            if (!isSubrepositoryPath(path) || typeof selected !== 'boolean')
+              throw new Error('Each subrepository selection requires a workspace-relative path and a boolean')
+            if (selected) excluded.delete(path)
+            else excluded.add(path)
+          }
+          workspace.excludedSubrepositoryPaths = [...excluded].sort()
+        }
+        if (workspace.excludedSubrepositoryPaths.length) data.workspaces[directory] = workspace
+        else if (workspace.includeSubrepositories) data.workspaces[directory] = true
+        else delete data.workspaces[directory]
+      }
+      if ('retryCount' in patch) {
+        if (!validRetryCount(patch.retryCount))
+          throw new Error('retryCount must be a nonnegative safe integer')
+        global.retryCount = patch.retryCount
+      }
+      if ('modelConcurrency' in patch)
+        global.modelConcurrency = { ...modelLimits(global.modelConcurrency), ...modelLimits(patch.modelConcurrency, true) }
       if ('model' in patch) global.model = checkedModel(patch.model, 'model')
       if ('repositoryModel' in patch)
         current.model = checkedModel(patch.repositoryModel, 'repositoryModel')
@@ -235,7 +325,7 @@ export class InstructionStore {
       } finally {
         await rm(tmp, { force: true })
       }
-      return this.get(root)
+      return this.get(root, { directory })
     }
     const next = this.writes.then(apply)
     this.writes = next.catch(() => {})

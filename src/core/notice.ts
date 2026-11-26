@@ -284,6 +284,7 @@ export class CommitNotifier {
   declare headMatches: typeof headMatches
   declare createMessage: typeof createNoticeMessage
   declare now: () => number
+  private readonly announcements = new Map<string, Promise<void>>()
   constructor(ctx: HostContext, options: NoticeOptions = {}) {
     this.ctx = ctx
     this.store = options.store ?? new PendingNoticeStore()
@@ -317,10 +318,20 @@ export class CommitNotifier {
    */
   async announce(
     sessionId: string | undefined,
-    { hash, message, cwd }: { hash: string; message: string; cwd?: string },
+    commit: { hash: string; message: string; cwd?: string },
   ) {
-    if (typeof sessionId !== 'string' || !sessionId) return
-    if (typeof hash !== 'string' || !hash) return
+    if (typeof sessionId !== 'string' || !sessionId || typeof commit.hash !== 'string' || !commit.hash) return
+    // Batch commits can complete together. Only one update may observe and
+    // replace the Session's pending notice at a time.
+    const previous = this.announcements.get(sessionId) ?? Promise.resolve()
+    const next = previous.then(() => this.announceOnce(sessionId, commit))
+    this.announcements.set(sessionId, next)
+    try { await next }
+    finally {
+      if (this.announcements.get(sessionId) === next) this.announcements.delete(sessionId)
+    }
+  }
+  private async announceOnce(sessionId: string, { hash, message, cwd }: { hash: string; message: string; cwd?: string }) {
     try {
       // A cold store must be read before `peek`, or an entry from an earlier run
       // would be replaced without removing the message still queued for it.

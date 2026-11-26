@@ -25,7 +25,7 @@ Requires Node **22.22.1+**. Restart the corresponding DSH Host after installatio
 
 ## Use
 
-Open a conversation in a Git worktree. The floating panel shows branch and changed-line counts; its settings support repository/global model selection, commit instructions and position reset.
+Open a conversation in a Git worktree or a directory containing repositories. The floating panel shows branches and changed-line counts. Enable **Include subrepositories** in Repository settings to show and batch-commit checked nested Git repositories. Every discovered repository is checked by default. Models share a configurable concurrency limit across repositories (default 4).
 
 If changes are already staged, Commit uses only that index. Otherwise it stages all non-ignored worktree changes **before** generating the message; a generation failure leaves them staged for inspection or retry. Git hooks run normally. Commit never pushes automatically. Push and Merge-and-delete are separate user actions; merging switches to the existing local default branch and safely deletes the local source branch. Conflicts are preserved for inspection.
 

@@ -4,12 +4,16 @@
 
 The settings page has two tabs at its top:
 
-- **Repository** (default when a Git project is active): **Model** (default **Inherit Global (provider / model)**, or select a repository-specific model), **Inherit global instruction** (checked by default), **Repository commit instruction**, and the canonical Git repository path. The model dropdown's inherit option has the *fixed value* `inherit-global`, even as its label updates when the global model changes. Model inheritance and instruction inheritance are independent. Choosing an explicit model affects only this repository.
-- **Global**: **Global commit instruction**, **Model** (explicit DSH provider/model, or DSH default), **Automatically hide floating window in non-git projects** (off by default), **Show token details** (off by default), and **Countdown color** (orange `#f59e0b` by default).
+- **Repository** (default when a Git project is active): **Model** (inherit or select an explicit DSH provider/model), **Concurrency** (shown with an explicit model), **Inherit global instruction** (checked by default), **Repository commit instruction**, and the path. Under the path, **Include subrepositories** is off by default. Its list shows workspace-relative paths even when inclusion is off. Each discovered subrepository has its own checkbox, checked by default; only checked subrepositories appear in the floating panel when inclusion is on. In a non-Git directory, use the Repository tab to configure inclusion; the Global tab remains the default there.
+- **Global**: **Global commit instruction**, **Model** (explicit DSH provider/model or DSH default), **Concurrency**, **Retry count** (default **1**), **Automatically hide floating window in non-git projects** (off by default), **Show token details** (off by default), and **Countdown color** (orange `#f59e0b` by default).
 
-In a non-Git directory the Global tab is selected automatically, while Repository displays **Not a git repository** if opened. The position-reset action lives separately under **Plugins → dsh-git-commit**, so it remains available without any active Session or Git repository.
+The preview recursively finds independent Git worktrees, excluding symlinked directories, submodules and linked worktrees. Inclusion and individual checkbox choices are saved for the Session's effective directory; model and instruction overrides are saved for the canonical Git root. Existing settings default to the previous single-repository behavior. The position-reset action remains under **Plugins → dsh-git-commit**.
 
-Repository models are persisted in each Git root's `repositories[root].model`. A missing model or `null` means **inherit Global**; an existing settings file keeps its previous global `model` value and every repository continues to inherit it until explicitly overridden. The effective provider/model is resolved immediately before each commit as **repository override → global override → DSH default → first configured model**, so this setting affects both large-Diff decisions and final commit generation.
+When a subrepository is opened directly, a missing model or instruction uses the same global rules as before. When operated from a main repository's floating panel, each missing setting falls back to that main repository: **child model override → main model override → global model override → DSH default → first configured model**. A nonempty child instruction replaces the main instruction; the child's explicitly set global-instruction checkbox takes precedence over the main checkbox. When there is no main Git repository, there is no intermediate fallback.
+
+Each effective **provider/model** pair has one shared positive-integer concurrency limit, default **4**. Editing the same model from Global or Repository edits the same value; the limit applies across all repositories and Sessions in one Host. Changes to the limit affect queued work without interrupting active model generation. It does not limit explicit Push, Merge-and-delete, or commits with caller-supplied messages.
+
+**Retry count** is a global number of additional attempts after a commit error. For example, **1** means up to two attempts in total; **0** disables retries. During retries the repository stays in its existing committing state. A successful result is displayed normally; if every attempt fails, only the last error is shown. Batch commits use the same policy independently per repository. Push and Merge-and-delete are not retried.
 
 ## Position and layout
 
@@ -21,14 +25,18 @@ The initial position is `right: 24px; bottom: 98px`. Each completed drag and aut
 
 ## Status and commit feedback
 
-- Row 1: branch with a tooltip containing its full name; fold button at the right.
+The panel starts with **Commit all repositories** and a divider only when **Include subrepositories** is enabled and at least one discovered subrepository is checked. When this header is visible, **Settings** is immediately to the right of **Commit all repositories**. The existing main Git repository section stays first when present. Changing the inclusion setting uses the discovered list without restarting background polling or clearing the main repository’s status and feedback. Background checks update the panel and settings list only when their results change. Each included subrepository section is separated by a divider and shows its name, branch, line counts and actions, in that order. A unique folder name is shown on its own; every repeated name uses its relative path instead.
+
+**Commit all repositories** starts work on all displayed repositories; model jobs above their shared limit wait. Clean repositories are skipped. Success, failure and retry are per repository: failures never roll back a success or stop a sibling. This action never pushes or merges.
+
+- Main repository row 1: branch with a tooltip containing its full name; fold button at the right.
 - Row 2: `+added` and `−deleted` relative to HEAD, plus trackable untracked text files.
-- Row 3: left-aligned Commit and Settings, plus Push after a successful commit and Merge-and-delete for eligible non-default branches.
+- Row 3: left-aligned Commit, plus Settings when the batch header is hidden, Push after a successful commit, and Merge-and-delete for eligible non-default branches.
 - Push and Merge-and-delete each have their own result notice and ten-second countdown. Hover pauses every visible countdown at its own remaining duration; a result for one operation does not reset another. The Push action remains available after a successful merge.
 - On success, for **10 seconds**: first line `Committed <hash> · +<additions> −<deletions>` (monospace), second line **only** the commit subject (UI font), optional third monospace metrics line, and a configurable countdown bar.
 - Optional metrics: `↓ <input> · ↑ <output> | <TTFT>s · <decode speed>t/s`. Input includes uncached, cache-read and cache-write tokens; unknown values show `—`.
 
-For non-Git directories the expanded panel says **Not a git repository** and has a fold button. In the compact state the Git icon has a red cross. Neither state allows committing or opening settings. With automatic hiding enabled, neither state is shown.
+When a non-Git directory has no included repositories, the expanded panel says **Not a git repository** and offers Settings and Fold, but no commit action. In the compact state the Git icon has a red cross. Automatic hiding applies only when there is neither a main Git repository nor any included subrepository.
 
 ## Model notices
 
