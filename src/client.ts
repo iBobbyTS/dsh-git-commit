@@ -99,7 +99,6 @@ const translations = {
     gitCommit: 'Git 提交',
     settingsTitle: 'Git 提交设置',
     settingsScope: 'Git 提交设置范围',
-    dragWindow: '拖动 Git 提交浮窗',
     notRepository: '当前目录不是 Git 仓库',
     collapse: '折叠 Git 提交浮窗',
     committing: '正在提交更改',
@@ -160,7 +159,6 @@ const translations = {
     gitCommit: 'Git commit',
     settingsTitle: 'Git commit settings',
     settingsScope: 'Git commit settings scope',
-    dragWindow: 'Drag Git commit window',
     notRepository: 'Not a git repository',
     collapse: 'Collapse Git commit',
     committing: 'Committing changes',
@@ -223,7 +221,9 @@ const CSS = `
       .dgc-root{position:absolute;z-index:24;pointer-events:none;color:var(--dsw-alias-label-primary);font-size:12px}
       .dgc-card{pointer-events:auto;width:max-content;min-width:102px;max-width:none;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;box-shadow:0 8px 26px #0004;padding:10px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px}
       .dgc-line{display:flex;align-items:center;gap:8px;min-width:0}.dgc-branch{font-weight:600;font-family:ui-monospace,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;max-width:128px}
-      .dgc-grip{cursor:grab;touch-action:none;user-select:none;color:var(--dsw-alias-label-secondary)}.dgc-grip:active{cursor:grabbing}
+      .dgc-card:not(.dgc-card-collapsed){cursor:grab;touch-action:none}
+      .dgc-card:not(.dgc-card-collapsed):active{cursor:grabbing}
+      .dgc-card [data-dgc-panel-text]{cursor:text;user-select:text}
       .dgc-numbers{font:600 13px ui-monospace,Menlo,monospace;display:flex;gap:15px;white-space:nowrap;width:max-content;max-width:100%;min-width:0;overflow:hidden}.dgc-add{color:var(--dsw-alias-state-success-primary)}.dgc-del{color:var(--dsw-alias-state-error-primary)}
       .dgc-button{font:inherit;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;padding:6px 9px;cursor:pointer;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
       .dgc-button:hover:not(:disabled){border-color:var(--dsw-alias-border-l2)}
@@ -237,7 +237,8 @@ const CSS = `
       .dgc-icon-button svg{width:19px;height:19px;display:block;flex-shrink:0}
       .dgc-actions .dgc-primary,.dgc-actions .dgc-secondary{width:36px;height:36px;min-width:36px;flex:0 0 36px;padding:0}
       .dgc-actions .dgc-merge-delete{width:56px;min-width:56px;flex:0 0 56px;gap:3px}
-      .dgc-card-multi{max-height:min(75vh, calc(100dvh - 12px));overflow:auto}
+      /* Keep vertical touch scrolling for the scrollable repository list. */
+      .dgc-card.dgc-card-multi{max-height:min(75vh, calc(100dvh - 12px));overflow:auto;touch-action:pan-y}
       .dgc-repository,.dgc-repository-row,.dgc-repository-list,.dgc-batch-bar{display:flex;flex-direction:column;gap:8px;min-width:0}
       .dgc-repository-list[hidden]{display:none}
       .dgc-repository-name{font-weight:600;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -256,14 +257,13 @@ const CSS = `
       .dgc-collapsed-trigger svg{width:22px;height:22px}
       .dgc-collapsed-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-4px}
       .dgc-card-no-repo{width:max-content;min-width:0;max-width:216px;padding:10px 12px}
-      .dgc-no-repo{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;color:var(--dsw-alias-label-primary);cursor:grab;touch-action:none;user-select:none}.dgc-no-repo:active{cursor:grabbing}
+      .dgc-no-repo{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;color:var(--dsw-alias-label-primary)}
       .dgc-git-cross{position:absolute;top:5px;right:5px;width:14px;height:14px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:var(--dsw-alias-bg-layer-1);color:#ef4444;pointer-events:none}
       .dgc-git-cross svg{width:12px;height:12px;stroke-width:2.8}
       /* DSH expresses the resolved theme on body, not [data-theme] or the OS media query. */
       body[data-ds-dark-theme] .dgc-card{background:#2b3038;border-color:#48505b;box-shadow:0 12px 32px rgba(0,0,0,.48),0 2px 8px rgba(0,0,0,.23)}
       body[data-ds-dark-theme] .dgc-card .dgc-repository-divider{border-top-color:#596271}
       body[data-ds-dark-theme] .dgc-root{color:#f4f6f9}
-      body[data-ds-dark-theme] .dgc-grip{color:#b6bdc8}
       body[data-ds-dark-theme] .dgc-primary{background:#101216;color:#f5f7fa;border-color:#414852}
       body[data-ds-dark-theme] .dgc-primary:hover:not(:disabled){background:#191d24;border-color:#66707e}
       body[data-ds-dark-theme] .dgc-secondary{background:#383e47;color:#f3f5f8;border-color:#4c5560}
@@ -1011,6 +1011,9 @@ function apply(ctx: ClientContext) {
     title: t('commitSettings'), 'aria-label': t('commitSettings'), onClick,
   }, actionIcon('settings'))
 
+  // Mark inline text, not its layout box: the empty space beside a label can still drag.
+  const panelText = (text: string, className?: string) => h('span', { className, 'data-dgc-panel-text': '' }, text)
+
   function repositoryContent(model: RepositoryModel, floatingPreference: typeof visibility.value, openSettings?: () => void, blockCommit = false) {
     const { problem, notice, skipped, feedback, pushFeedback, mergeFeedback, pushReady, working, actionWorking, hasChanges, onCommit, onFollowUp } = model
     const data = model.data?.isRepository ? model.data : null
@@ -1045,7 +1048,7 @@ function apply(ctx: ClientContext) {
                 : 'dgc-notice dgc-error',
               title: message,
             },
-            message,
+            panelText(message),
           ),
           h(
             'div',
@@ -1073,8 +1076,8 @@ function apply(ctx: ClientContext) {
         h(
           'div',
           { className: 'dgc-numbers' },
-          h('span', { className: 'dgc-add' }, `+${data?.additions ?? 0}`),
-          h('span', { className: 'dgc-del' }, `−${data?.deletions ?? 0}`),
+          panelText(`+${data?.additions ?? 0}`, 'dgc-add'),
+          panelText(`−${data?.deletions ?? 0}`, 'dgc-del'),
         ),
         h(
           'div',
@@ -1148,7 +1151,7 @@ function apply(ctx: ClientContext) {
           openSettings ? settingsButton(openSettings) : null,
         ),
         problem
-          ? h('div', { className: 'dgc-notice dgc-error' }, problem)
+          ? h('div', { className: 'dgc-notice dgc-error' }, panelText(problem))
           : null,
         notice
           ? h(
@@ -1158,7 +1161,7 @@ function apply(ctx: ClientContext) {
                 role: 'alert',
                 style: { whiteSpace: 'pre-wrap' },
               },
-              errorText(notice),
+              panelText(errorText(notice)),
             )
           : null,
         feedback
@@ -1176,15 +1179,15 @@ function apply(ctx: ClientContext) {
                   className: 'dgc-result-head',
                   title: `${t('committed', { hash: feedback.hash })} · +${feedback.additions} −${feedback.deletions}`,
                 },
-                `${t('committed', { hash: feedback.hash })} · `,
-                h('span', { className: 'dgc-add' }, `+${feedback.additions}`),
+                panelText(`${t('committed', { hash: feedback.hash })} · `),
+                panelText(`+${feedback.additions}`, 'dgc-add'),
                 ' ',
-                h('span', { className: 'dgc-del' }, `−${feedback.deletions}`),
+                panelText(`−${feedback.deletions}`, 'dgc-del'),
               ),
               h(
                 'div',
                 { className: 'dgc-result-subject', title: feedback.subject },
-                feedback.subject,
+                panelText(feedback.subject),
               ),
               floatingPreference.showTokenDetails
                 ? h(
@@ -1193,7 +1196,7 @@ function apply(ctx: ClientContext) {
                       className: 'dgc-result-metrics',
                       title: tokenLine(feedback.llm),
                     },
-                    tokenLine(feedback.llm),
+                    panelText(tokenLine(feedback.llm)),
                   )
                 : null,
               h(
@@ -1218,7 +1221,7 @@ function apply(ctx: ClientContext) {
               ),
             )
           : null,
-        skipped ? h('div', { className: 'dgc-subtle', role: 'status' }, t('nothingToCommit')) : null,
+        skipped ? h('div', { className: 'dgc-subtle', role: 'status' }, panelText(t('nothingToCommit'))) : null,
         actionResult(pushFeedback.value, 'push', !!feedback),
         actionResult(
           mergeFeedback.value,
@@ -1242,9 +1245,9 @@ function apply(ctx: ClientContext) {
       }
     }, [registry, entry.root])
     return h('section', { className: 'dgc-repository', 'aria-label': entry.relativePath },
-      h('div', { className: 'dgc-repository-name', title: entry.relativePath }, label),
+      h('div', { className: 'dgc-repository-name', title: entry.relativePath }, panelText(label)),
       h('div', { className: 'dgc-branch', title: repository.data?.isRepository ? repository.data.branch : undefined },
-        repository.data?.isRepository ? repository.data.branch : t('loading')),
+        panelText(repository.data?.isRepository ? repository.data.branch : t('loading'))),
       ...repositoryContent(repository, floatingPreference),
     )
   }
@@ -1508,7 +1511,13 @@ function apply(ctx: ClientContext) {
       }
     }
     const onDragStart = (event: React.PointerEvent<HTMLElement>) => {
-      if (event.button !== 0) return
+      if (event.button !== 0 || !event.isPrimary) return
+      if (!collapsed) {
+        const target = event.target as Element
+        if (target.closest('button, a, input, label, select, textarea, [contenteditable], [data-dgc-panel-text]')) return
+        // A blank-area drag should not start a native text selection.
+        event.preventDefault()
+      }
       const root = event.currentTarget.closest<HTMLElement>('.dgc-root')
       const top = floatingPosition.value.top ?? root?.offsetTop ?? 0
       drag.current = {
@@ -1539,7 +1548,7 @@ function apply(ctx: ClientContext) {
     const onDragEnd = (event: React.PointerEvent<HTMLElement>) => {
       if (drag.current?.id !== event.pointerId) return
       if (drag.current.moved) {
-        suppressClick.current = true
+        if (collapsed) suppressClick.current = true
         void persistPosition(floatingPosition.value, cwd, setNotice)
       }
       drag.current = null
@@ -1547,8 +1556,9 @@ function apply(ctx: ClientContext) {
         event.currentTarget.releasePointerCapture(event.pointerId)
       } catch {}
     }
-    const onDragCancel = () => {
-      if (drag.current?.moved)
+    const onDragCancel = (event: React.PointerEvent<HTMLElement>) => {
+      if (drag.current?.id !== event.pointerId) return
+      if (drag.current.moved)
         void persistPosition(floatingPosition.value, cwd, setNotice)
       drag.current = null
       suppressClick.current = false
@@ -1558,6 +1568,7 @@ function apply(ctx: ClientContext) {
       onPointerMove: onDragMove,
       onPointerUp: onDragEnd,
       onPointerCancel: onDragCancel,
+      onLostPointerCapture: onDragCancel,
     }
     const fold = (event: React.MouseEvent<HTMLElement>) => {
       resumeFeedback()
@@ -1579,7 +1590,6 @@ function apply(ctx: ClientContext) {
       type: 'button', className: 'dgc-fold', title: t('collapse'),
       'aria-label': t('collapse'), onClick: fold,
     }, actionIcon('collapse'))
-    const grip = h('span', { className: 'dgc-grip', title: t('dragWindow'), ...dragHandlers }, '⠿')
     const hasMain = !!data || !!group?.root
     const nameCounts = new Map<string, number>()
     for (const { name } of children) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
@@ -1588,13 +1598,12 @@ function apply(ctx: ClientContext) {
     return h('div', { className: 'dgc-root', style: location, ref: rootRef },
       h('div', {
         className: 'dgc-card' + (collapsed ? ' dgc-card-collapsed' : isNonGit ? ' dgc-card-no-repo' : children.length ? ' dgc-card-multi' : ''),
-        ...(collapsed ? {} : { onMouseEnter: pauseFeedback, onMouseLeave: resumeFeedback }),
+        ...(collapsed ? {} : { ...dragHandlers, onMouseEnter: pauseFeedback, onMouseLeave: resumeFeedback }),
         ...(isNonGit && !collapsed ? { role: 'status' } : {}),
       },
       compact,
       !collapsed && children.length > 0 ? h('div', { className: 'dgc-batch-bar' },
         h('div', { className: 'dgc-line' },
-          !hasMain ? grip : null,
           h('button', {
             type: 'button', className: 'dgc-button dgc-icon-button dgc-primary dgc-batch',
             disabled: batch === view.current, 'aria-label': t('commitAll'), title: t('commitAll'), onClick: commitAll,
@@ -1607,11 +1616,11 @@ function apply(ctx: ClientContext) {
       !collapsed && (hasMain || !children.length)
         ? isNonGit
           ? h('div', { className: 'dgc-line' },
-            h('span', { className: 'dgc-no-repo', title: t('dragWindow'), ...dragHandlers }, t('notRepository')),
+            h('span', { className: 'dgc-no-repo' }, panelText(t('notRepository'))),
             settingsButton(openSettings), foldButton,
           )
           : h('div', { className: 'dgc-repository' },
-            h('div', { className: 'dgc-line' }, grip, h('span', { className: 'dgc-branch', title: branchTitle }, branchTitle), foldButton),
+            h('div', { className: 'dgc-line' }, h('span', { className: 'dgc-branch', title: branchTitle }, panelText(branchTitle)), foldButton),
             ...repositoryContent(main, floatingPreference, children.length ? undefined : openSettings, !group),
           )
         : null,
@@ -1625,7 +1634,7 @@ function apply(ctx: ClientContext) {
         )),
       ) : null,
       !collapsed && (groupError || windowNotice) ? h('div', { className: 'dgc-notice dgc-error', role: 'alert' },
-        groupError ? t('scanFailed', { reason: groupError }) : errorText(windowNotice),
+        panelText(groupError ? t('scanFailed', { reason: groupError }) : errorText(windowNotice)),
       ) : null,
       ),
     )

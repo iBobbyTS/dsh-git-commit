@@ -17,7 +17,7 @@ Each effective **provider/model** pair has one shared positive-integer concurren
 
 ## Position and layout
 
-The expanded panel grows to fit the branch, added/deleted line counts, action buttons and result notices. Commit and Settings use 36 × 36 px buttons; Push and the wider Merge-and-delete action appear when applicable. Its compact state is 44 × 44 px. The first collapse fixes the current top-right corner so expanding does not change the anchored corner. Both the main drag handle and compact Git icon are draggable.
+The expanded panel grows to fit the branch, added/deleted line counts, action buttons and result notices. Commit and Settings use 36 × 36 px buttons; Push and the wider Merge-and-delete action appear when applicable. Its compact state is 44 × 44 px. The first collapse fixes the current top-right corner so expanding does not change the anchored corner. Drag the expanded panel from any blank area, including padding, gaps, and dividers. Text remains selectable and buttons keep their normal behavior. The compact Git icon can still be dragged or clicked to expand. On touchscreens, vertical swipes in a multi-repository panel are reserved for scrolling.
 
 All four sides respect a 6px visible inset. The plugin measures the actual panel dimensions and the visible intersection between the containing DSH overlay and the browser window. On window resizing, container resizing, and panel size changes (including the confirmation panel), any out-of-bounds position is moved to the nearest valid location.
 

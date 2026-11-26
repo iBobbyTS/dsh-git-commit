@@ -592,7 +592,7 @@ test('Collapsed Git button drags without expanding, and click preserves upper-ri
   let icon=readVirtualDom(collapsed,matchButton('Git commit'))[0];
   const root={offsetTop:310};
   const currentTarget={closest:()=>root,setPointerCapture:()=>{},releasePointerCapture:()=>{}};
-  const down={button:0,pointerId:7,clientX:100,clientY:180,currentTarget};
+  const down={button:0,isPrimary:true,pointerId:7,clientX:100,clientY:180,currentTarget};
   icon.props.onPointerDown(down);
   icon.props.onPointerMove({...down,clientX:80,clientY:207});
   const moved=t.render(p);
@@ -632,7 +632,7 @@ test('Non-Git panel folds to crossed Git icon, drags and respects automatic hide
   assert.equal(readVirtualDom(compact,matchButton('Git commit')).length,1);
   const button=readVirtualDom(compact,matchButton('Git commit'))[0];
   const currentTarget={closest:()=>({offsetTop:246,offsetWidth:44,offsetHeight:44,offsetParent:{clientWidth:800,clientHeight:600,getBoundingClientRect:()=>({left:0,top:0})}}),setPointerCapture(){},releasePointerCapture(){}};
-  const mouse={button:0,pointerId:8,clientX:180,clientY:260,currentTarget};
+  const mouse={button:0,isPrimary:true,pointerId:8,clientX:180,clientY:260,currentTarget};
   button.props.onPointerDown(mouse);
   button.props.onPointerMove({...mouse,clientX:210,clientY:235});
   button.props.onPointerUp({...mouse,clientX:210,clientY:235});
@@ -866,24 +866,70 @@ test('commit confirmation remains two lines without tokens when details disabled
 });
 
 
+test('expanded panel drags from dividers and gaps without capturing text or controls',async()=>{
+  const cwd='/example/repo-one';
+  const t=clientHarness({simulateDom:true,subrepositories:{[cwd]:[{root:cwd+'/child',name:'child',relativePath:'child'}]},
+    includeSubrepositories:{[cwd]:true}});
+  const p=t.mount('shell.overlay');t.render(p);await t.settle();t.render(p);await t.settle();
+  const dom=t.render(p);
+  const card=readVirtualDom(dom,n=>n.props?.className==='dgc-card dgc-card-multi')[0];
+  const divider=readVirtualDom(card,n=>n.type==='hr')[0];
+  const settings=readVirtualDom(card,matchButton('Commit settings'))[0];
+  const marked=readVirtualDom(card,n=>n.props?.['data-dgc-panel-text']!==undefined);
+  assert.deepEqual(marked.map(textOf),['main','+268','−141','child','main','+268','−141']);
+  assert.equal(readVirtualDom(card,n=>n.props?.className==='dgc-grip').length,0);
+  let captured=0,prevented=0;
+  const currentTarget={closest:()=>dom.props.ref.current,setPointerCapture(){captured++;},releasePointerCapture(){}};
+  const start={button:0,isPrimary:true,pointerId:19,clientX:300,clientY:300,currentTarget,preventDefault(){prevented++;}};
+  const press=(node,selector,override={})=>card.props.onPointerDown({...start,...override,target:{closest(query){
+    return query.split(', ').includes(selector) ? node : null;
+  }}});
+  for(const node of marked) press(node,'[data-dgc-panel-text]');
+  press(settings,'button'); // closest() also covers the button's nested icon.
+  press(divider,'hr',{button:2});
+  press(divider,'hr',{isPrimary:false});
+  card.props.onPointerMove({...start,clientX:275,clientY:265});
+  assert.equal(t.render(p).props.style.top,undefined);
+  assert.equal(captured,0);
+  assert.equal(prevented,0);
+  settings.props.onClick();
+  assert.equal(t.opened.length,1);
+
+  press(divider,'hr');
+  card.props.onPointerMove({...start,clientX:299,clientY:299});
+  assert.equal(t.render(p).props.style.top,undefined,'small movements do not drag the panel');
+  card.props.onPointerCancel({...start,pointerId:20});
+  card.props.onPointerMove({...start,clientX:275,clientY:265});
+  card.props.onLostPointerCapture(start);
+  card.props.onPointerUp(start);
+  await t.settle();
+  assert.equal(t.render(p).props.style.right,49);
+  assert.equal(t.render(p).props.style.top,347);
+  assert.equal(captured,1);
+  assert.equal(prevented,1);
+  assert.equal(t.calls.filter(x=>x.method==='saveSettings'&&'floatingPosition' in x.payload.patch).length,1);
+  t.unmount(p);
+});
+
 test('floating panel is clamped on all four sides using actual parent dimensions and persists completed drags',async()=>{
   const t=clientHarness({simulateDom:true});
   const p=t.mount('shell.overlay');t.render(p);await t.settle();
   t.render(p);
-  const grip=readVirtualDom(t.render(p),n=>n.props?.className==='dgc-grip')[0];
+  const card=readVirtualDom(t.render(p),n=>n.props?.className==='dgc-card')[0];
   const root={offsetTop:382,offsetWidth:180,offsetHeight:120,offsetParent:t.container};
   const el={closest:()=>root,setPointerCapture(){},releasePointerCapture(){}};
-  const start={button:0,pointerId:40,clientX:300,clientY:300,currentTarget:el};
-  grip.props.onPointerDown(start);
-  grip.props.onPointerMove({...start,clientX:-9999,clientY:-9999});
+  const start={button:0,isPrimary:true,pointerId:40,clientX:300,clientY:300,currentTarget:el,
+    target:{closest:()=>null},preventDefault(){}};
+  card.props.onPointerDown(start);
+  card.props.onPointerMove({...start,clientX:-9999,clientY:-9999});
   let rootDom=t.render(p);
   assert.equal(rootDom.props.style.right,614,'left limit = 800-180-6');
   assert.equal(rootDom.props.style.top,6,'top limit');
-  grip.props.onPointerMove({...start,clientX:9999,clientY:9999});
+  card.props.onPointerMove({...start,clientX:9999,clientY:9999});
   rootDom=t.render(p);
   assert.equal(rootDom.props.style.right,6,'right limit');
   assert.equal(rootDom.props.style.top,474,'bottom limit = 600-120-6');
-  grip.props.onPointerUp(start);
+  card.props.onPointerUp(start);
   await t.settle();
   const saves=t.calls.filter(x=>x.method==='saveSettings'&&'floatingPosition' in x.payload.patch);
   assert.equal(saves.length,1,'one write per completed drag, not per pointer frame');
