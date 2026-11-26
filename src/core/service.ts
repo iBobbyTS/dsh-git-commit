@@ -90,7 +90,7 @@ export class GitCommitService {
   >
   declare commitSequence: number
   private readonly modelSlots = new ModelConcurrency()
-  private readonly scans = new Map<string, { value: Promise<WorkspaceScan>; readyAt: number | null }>()
+  private readonly scans = new Map<string, { ruleKey: string; value: Promise<WorkspaceScan>; readyAt: number | null }>()
 
   constructor(ctx: HostContext, options: ServiceOptions = {}) {
     this.ctx = ctx
@@ -146,11 +146,12 @@ export class GitCommitService {
     const directory = typeof cwd === 'string' && cwd.trim() ? await realpath(cwd) : null
     return { directory, root: await repoRootOrNull(directory) }
   }
-  private workspaceScan(directory: string, fresh = false) {
+  private workspaceScan(directory: string, ignoredDirs: readonly string[], fresh = false) {
+    const ruleKey = JSON.stringify(ignoredDirs)
     const existing = this.scans.get(directory)
-    if (existing && (existing.readyAt === null || (!fresh && Date.now() - existing.readyAt < 4000)))
+    if (existing?.ruleKey === ruleKey && (existing.readyAt === null || (!fresh && Date.now() - existing.readyAt < 4000)))
       return existing.value
-    const entry = { value: scanWorkspace(directory), readyAt: null as number | null }
+    const entry = { ruleKey, value: scanWorkspace(directory, ignoredDirs), readyAt: null as number | null }
     this.scans.set(directory, entry)
     // Keep recent scan results bounded; retain in-flight entries for coalescing.
     for (const [path, scan] of this.scans) {
@@ -167,14 +168,14 @@ export class GitCommitService {
     const [root, settings] = await Promise.all([
       repoRootOrNull(directory), this.store.get(null, { directory }),
     ])
-    const includeSubrepositories = settings.includeSubrepositories
+    const { includeSubrepositories, ignoredSubrepositoryDirs } = settings
     const scan = includeSubrepositories || request.discover === true
-      ? await this.workspaceScan(directory)
+      ? await this.workspaceScan(directory, ignoredSubrepositoryDirs)
       : null
     const discovered = scan?.children ?? []
     const excluded = new Set(settings.excludedSubrepositoryPaths)
     return {
-      directory, root, includeSubrepositories,
+      directory, root, includeSubrepositories, ignoredSubrepositoryDirs,
       children: request.discover === true ? discovered : discovered.filter((child) => !excluded.has(child.relativePath)),
       ...(scan?.error ? { scanError: scan.error } : {}),
     }
@@ -191,7 +192,7 @@ export class GitCommitService {
     ])
     if (!settings.includeSubrepositories) throw new Error('Subrepositories are not enabled for this workspace')
     const primaryDirectory = primary === null ? null : await realpath(primary)
-    const scan = await this.workspaceScan(directory, fresh)
+    const scan = await this.workspaceScan(directory, settings.ignoredSubrepositoryDirs, fresh)
     if (target !== primaryDirectory) {
       const child = scan.children.find((entry) => entry.root === target)
       if (!child) throw new Error('Target is no longer a repository in this workspace')

@@ -1,7 +1,7 @@
 import { readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep, basename } from 'node:path'
 import type { GitRepositoryEntry } from '../protocol.js'
-import { git, repoRoot } from './git.js'
+import { git, repoRoot, worktreeExclusionPathspecs } from './git.js'
 
 export function childPath(directory: string, target: string) {
   const path = relative(directory, target)
@@ -12,13 +12,14 @@ export function childPath(directory: string, target: string) {
 
 export interface WorkspaceScan {
   children: GitRepositoryEntry[]
-  /** Include non-selectable worktree boundaries so they cannot be staged accidentally. */
+  /** Non-selectable worktrees and pruned directories that grouped staging must not cross. */
   boundaries: string[]
   error?: string
 }
 
 /** A directory walk anchored at the real cwd. Git confirms each .git candidate. */
-export async function scanWorkspace(directory: string): Promise<WorkspaceScan> {
+export async function scanWorkspace(directory: string, ignoredDirs: readonly string[]): Promise<WorkspaceScan> {
+  const ignored = new Set(ignoredDirs)
   const children: GitRepositoryEntry[] = []
   const boundaries: string[] = []
   const pending = [directory]
@@ -46,8 +47,12 @@ export async function scanWorkspace(directory: string): Promise<WorkspaceScan> {
         if (gitDir !== commonDir || superproject.trim()) continue
         children.push({ root, name: basename(root), relativePath: childPath(directory, root)! })
       }
-      for (const entry of entries)
-        if (entry.name !== '.git' && entry.isDirectory()) pending.push(join(path, entry.name))
+      for (const entry of entries) {
+        if (entry.name === '.git' || !entry.isDirectory()) continue
+        const child = join(path, entry.name)
+        if (ignored.has(entry.name)) boundaries.push(child)
+        else pending.push(child)
+      }
     } catch (error) {
       fail(path, error)
     }
@@ -67,6 +72,6 @@ export function nestedPathspecs(root: string, boundaries: string[]) {
     if (!path) return []
     for (let index = path.indexOf('/'); index !== -1; index = path.indexOf('/', index + 1))
       if (paths.has(path.slice(0, index))) return [] // A parent exclusion already covers it.
-    return [':(top,exclude,literal)' + path]
+    return worktreeExclusionPathspecs(path)
   })
 }

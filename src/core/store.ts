@@ -1,5 +1,8 @@
 import { details } from './errors.js'
-import { DEFAULT_RETRY_COUNT, modelConcurrencyKey, type GitCommitSettings } from '../protocol.js'
+import {
+  DEFAULT_IGNORED_SUBREPOSITORY_DIRS, DEFAULT_RETRY_COUNT, modelConcurrencyKey,
+  normalizeIgnoredDirectoryName, type GitCommitSettings,
+} from '../protocol.js'
 type Stored = {
   version: number
   global: Record<string, unknown>
@@ -56,11 +59,24 @@ const isSubrepositoryPath = (value: unknown): value is string =>
   typeof value === 'string' && !value.includes('\0') &&
   value.split('/').every((part) => part && part !== '.' && part !== '..')
 
+function ignoredDirectoryNames(value: unknown, strict = false) {
+  if (value === null || (!strict && !Array.isArray(value))) return [...DEFAULT_IGNORED_SUBREPOSITORY_DIRS]
+  if (!Array.isArray(value)) throw new Error('ignoredSubrepositoryDirs must be a list of directory names or null')
+  const names = new Set<string>()
+  for (const entry of value) {
+    const name = normalizeIgnoredDirectoryName(entry)
+    if (name) names.add(name)
+    else if (strict) throw new Error('Each ignored subrepository directory must be a directory name, not a path')
+  }
+  return [...names]
+}
+
 const workspaceSettings = (value: unknown) => ({
   includeSubrepositories: value !== false && !(plain(value) && value.includeSubrepositories === false),
   excludedSubrepositoryPaths: plain(value) && Array.isArray(value.excludedSubrepositoryPaths)
     ? value.excludedSubrepositoryPaths.filter(isSubrepositoryPath)
     : [],
+  ignoredSubrepositoryDirs: ignoredDirectoryNames(plain(value) ? value.ignoredSubrepositoryDirs : undefined),
 })
 
 const string = (value: unknown, field: string, limit = 12000) => {
@@ -202,6 +218,7 @@ export class InstructionStore {
       'floatingPosition',
       'includeSubrepositories',
       'subrepositorySelection',
+      'ignoredSubrepositoryDirs',
       'modelConcurrency',
       'retryCount',
     ]
@@ -278,7 +295,7 @@ export class InstructionStore {
           throw new Error('inheritGlobal must be a boolean')
         current.inheritGlobal = patch.inheritGlobal
       }
-      if ('includeSubrepositories' in patch || 'subrepositorySelection' in patch) {
+      if ('includeSubrepositories' in patch || 'subrepositorySelection' in patch || 'ignoredSubrepositoryDirs' in patch) {
         if (!directory) throw new Error('Subrepository settings require a workspace directory')
         const workspace = workspaceSettings(data.workspaces[directory])
         if ('includeSubrepositories' in patch) {
@@ -298,8 +315,14 @@ export class InstructionStore {
           }
           workspace.excludedSubrepositoryPaths = [...excluded].sort()
         }
-        if (workspace.excludedSubrepositoryPaths.length) data.workspaces[directory] = workspace
-        else data.workspaces[directory] = workspace.includeSubrepositories
+        if ('ignoredSubrepositoryDirs' in patch)
+          workspace.ignoredSubrepositoryDirs = ignoredDirectoryNames(patch.ignoredSubrepositoryDirs, true)
+        const { ignoredSubrepositoryDirs, ...selection } = workspace
+        const defaultDirs = ignoredSubrepositoryDirs.length === DEFAULT_IGNORED_SUBREPOSITORY_DIRS.length &&
+          ignoredSubrepositoryDirs.every((name, i) => name === DEFAULT_IGNORED_SUBREPOSITORY_DIRS[i])
+        if (!defaultDirs) data.workspaces[directory] = workspace
+        else if (selection.excludedSubrepositoryPaths.length) data.workspaces[directory] = selection
+        else data.workspaces[directory] = selection.includeSubrepositories
       }
       if ('retryCount' in patch) {
         if (!validRetryCount(patch.retryCount))

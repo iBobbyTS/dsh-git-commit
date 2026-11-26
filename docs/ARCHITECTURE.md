@@ -5,7 +5,7 @@
 - Host `lib/index.js` registers the Cordis service `gitCommit` and an authenticated exact Connection fetch route at `/api/git-commit`; it does not expose an unauthenticated web server.
 - Client `lib/client.js` is a Web/Desktop browser-loader bundle using DSH's `shell.overlay` and native right-sidebar slots. The on-screen Session is obtained from `sidebarRight.mounted`.
 - The targeted directory is the Session's effective working directory — DSH's live `workingDirectory` projection, which carries worktrees entered from the chat UI or the `create_worktree` tool — falling back to the row's original `cwd` when no projection value exists. The Host resolves `sessionId`-only requests through the same precedence: the `workingDirectory` service, then the Session's original header directory.
-- The Host watches filesystem changes with `fs.watch` and a bounded debounce; the Client checks a cheap change token every 900 ms, refreshing full status on changes and at least every 30 seconds.
+- The Host watches filesystem changes with `fs.watch` and a bounded debounce; the Client checks a cheap change token every 900 ms. The Client refreshes full status when the token or workspace scope changes, or on the 30-second fallback. After a failed poll it keeps the last snapshot with a refresh error and probes again after five seconds even if the token is unchanged. Until the first snapshot arrives, counts are unknown, not zero.
 
 ## Git index isolation
 
@@ -16,7 +16,7 @@
 
 Commit retries stay inside the same per-repository lock. A retry reuses the selected index tree and any successfully generated message rather than restaging; the pre-write HEAD and index checks still apply. Once Git reports that the commit was written, only result readback can retry. Cancellation stops further attempts, and a clean batch target or rejected admission is not retried. Intermediate failures are not published to the Client.
 
-When inclusion is on, the Host verifies that each group mutation still targets the main repository or an exact, selected subrepository root in the workspace. Automatic staging excludes all nested repository boundaries, including unchecked subrepositories and excluded worktrees, instead of producing an embedded-repository gitlink. The real staged index remains authoritative when the user staged paths explicitly. Workspace discovery and status reads never mutate the index or refs.
+When inclusion is on, the Host verifies that each group mutation still targets the main repository or an exact, selected subrepository root in the workspace. Automatic staging excludes all nested repository boundaries, including unchecked subrepositories and excluded worktrees, and prunes directories configured in **Ignore subpaths**, so hidden repositories cannot be staged as embedded-repository gitlinks. Even under an ignored directory, exclusions match the exact repository path and its descendants without asking Git to stage any ignored path. The real staged index remains authoritative when the user staged paths explicitly. Workspace discovery and status reads never mutate the index or refs.
 
 The plugin does not fetch, amend, force-push, reset refs, or stage ignored files. Commit, explicit Push and explicit Merge-and-delete share a per-repository exclusion lock: duplicate requests for the same operation share its result, while a different in-flight operation is rejected rather than queued.
 

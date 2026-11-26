@@ -68,7 +68,7 @@ function readVirtualDom(node, predicate, found = []) {
 }
 
 /** Minimal hook scheduler runs the published browser bundle (including effects). */
-function clientHarness({ initial = 'one', failSave = false, initialHide = false, initialShowTokens = false, initialColor = '#f59e0b', branchName = 'main', defaultBranch = 'main', actionResults = {}, initialPosition = null, simulateDom = false, initialGlobalModel = null, initialRepositoryModel = null, dshDefaultModel = null, fakeNow = null, initialLocale = 'en', subrepositories = {}, includeSubrepositories = {}, commitResult = null, catalogModels = [{provider:'mock',model:'m',providerName:'Mock',name:'M'}, {provider:'mock',model:'alt',providerName:'Mock',name:'Alt'}] } = {}) {
+function clientHarness({ initial = 'one', failSave = false, initialHide = false, initialShowTokens = false, initialColor = '#f59e0b', branchName = 'main', defaultBranch = 'main', actionResults = {}, initialPosition = null, simulateDom = false, initialGlobalModel = null, initialRepositoryModel = null, dshDefaultModel = null, fakeNow = null, initialLocale = 'en', subrepositories = {}, includeSubrepositories = {}, commitResult = null, statusResponse = null, workspaceResponse = null, catalogModels = [{provider:'mock',model:'m',providerName:'Mock',name:'M'}, {provider:'mock',model:'alt',providerName:'Mock',name:'Alt'}] } = {}) {
   const sessions = { ids: ['one', 'two'], byId: {
     one: { id: 'one', cwd: '/example/repo-one' },
     two: { id: 'two', cwd: '/example/plain-directory' },
@@ -80,10 +80,12 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
   const includes = { ...includeSubrepositories };
   const includesChildren = cwd => includes[cwd] !== false;
   const excludedPaths = new Map();
+  const ignoredDirectories = new Map();
+  const ignoredFor = cwd => ignoredDirectories.get(cwd) ?? ['.agent-work'];
   const childRoots = new Set(Object.values(subrepositories).flat().map(entry => entry.root));
   const isRepo = cwd => cwd?.includes('repo-one') || childRoots.has(cwd);
   const settingsFor = cwd => ({ ...saved, modelConcurrency: saved.modelConcurrency ?? {}, includeSubrepositories: includesChildren(cwd),
-    excludedSubrepositoryPaths: [...(excludedPaths.get(cwd) ?? [])],
+    excludedSubrepositoryPaths: [...(excludedPaths.get(cwd) ?? [])], ignoredSubrepositoryDirs: ignoredFor(cwd),
     ...(isRepo(cwd) ? { ...repoConfig, isRepository: true, root: cwd } : { repositoryInstruction:'',inheritGlobal:true,repositoryModel:null,isRepository:false,root:null }),
   });
   const locale = {
@@ -178,14 +180,20 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
       calls.push({method,payload});
       let value;
       if(method==='changeToken') value={token:isRepo(payload.cwd) ? 1 : null};
-      else if(method==='status')value=isRepo(payload.cwd)
-        ? {isRepository:true,root:payload.cwd,branch:branchName,defaultBranch,canMergeAndDelete:!!defaultBranch&&branchName!==defaultBranch&&branchName!=='main',additions:268,deletions:141,stagedFiles:0,untracked:0,binary:0}
-        : {isRepository:false,root:null};
+      else if(method==='status') {
+        value=isRepo(payload.cwd)
+          ? {isRepository:true,root:payload.cwd,branch:branchName,defaultBranch,canMergeAndDelete:!!defaultBranch&&branchName!==defaultBranch&&branchName!=='main',additions:268,deletions:141,stagedFiles:0,untracked:0,binary:0}
+          : {isRepository:false,root:null};
+        if (statusResponse) value = await statusResponse(payload, value);
+      }
       else if(method==='settings') value=settingsFor(payload.cwd);
-      else if(method==='workspaceRepositories') value={directory:payload.cwd,root:isRepo(payload.cwd)?payload.cwd:null,
-        includeSubrepositories:includesChildren(payload.cwd),
-        children:(subrepositories[payload.cwd] ?? []).filter(child =>
-          payload.discover || (includesChildren(payload.cwd) && !excludedPaths.get(payload.cwd)?.has(child.relativePath)))};
+      else if(method==='workspaceRepositories') {
+        value={directory:payload.cwd,root:isRepo(payload.cwd)?payload.cwd:null,
+          includeSubrepositories:includesChildren(payload.cwd), ignoredSubrepositoryDirs: ignoredFor(payload.cwd),
+          children:(subrepositories[payload.cwd] ?? []).filter(child => !child.relativePath.split('/').some(part => ignoredFor(payload.cwd).includes(part)) &&
+            (payload.discover || (includesChildren(payload.cwd) && !excludedPaths.get(payload.cwd)?.has(child.relativePath))))};
+        if (workspaceResponse) value = await workspaceResponse(payload, value);
+      }
       else if(method==='models')value={models:catalogModels,defaultModel:dshDefaultModel};
       else if(method==='saveSettings'){
         if(failSave)throw new Error('Permission denied');
@@ -193,6 +201,7 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
           if(['repositoryInstruction','inheritGlobal','repositoryModel'].includes(key)) {
             if(payload.cwd?.includes('repo-one'))repoConfig[key]=val;
           } else if (key==='includeSubrepositories') includes[payload.cwd]=val;
+          else if (key==='ignoredSubrepositoryDirs') ignoredDirectories.set(payload.cwd, val ?? ['.agent-work']);
           else if (key==='subrepositorySelection') {
             const excluded = excludedPaths.get(payload.cwd) ?? new Set();
             for (const [path, selected] of Object.entries(val)) {
@@ -1198,6 +1207,88 @@ test('inclusion toggles reuse discovery, preserve main feedback, and move the on
   t.unmount(tab); t.unmount(p);
 });
 
+test('the first scoped status is fetched after an older unscoped reply is discarded', async () => {
+  const initial = Promise.withResolvers();
+  const cwd = '/example/repo-one';
+  const t = clientHarness({ fakeNow: 1000, statusResponse: (request, status) => request.workspaceCwd
+    ? { ...status, branch: 'feature/status', additions: 7, deletions: 3 }
+    : initial.promise });
+  const panel = t.mount('shell.overlay');
+  try {
+    t.render(panel); await t.settle();
+    assert.deepEqual(t.calls.filter(call => call.method === 'status').map(call => call.payload.workspaceCwd), [undefined]);
+    // Workspace discovery has resolved; rendering applies the new scope while the old read is pending.
+    t.render(panel);
+    t.advanceTime(900); t.fireIntervals(900); await t.settle();
+    assert.match(textOf(t.render(panel)), /feature\/status/, 'do not wait for an obsolete read');
+    initial.resolve({ isRepository: true, root: cwd, branch: 'unscoped', additions: 99, deletions: 99 });
+    await t.settle();
+    const text = textOf(t.render(panel));
+    assert.match(text, /feature\/status/);
+    assert.match(text, /[+]7.*−3/);
+    assert.doesNotMatch(text, /unscoped|99/);
+    assert.deepEqual(t.calls.filter(call => call.method === 'status').map(call => call.payload.workspaceCwd), [undefined, cwd]);
+  } finally { initial.resolve(); t.unmount(panel); }
+});
+
+test('a transient status failure keeps the last snapshot and recovers without a new change token', async () => {
+  let phase = 'initial';
+  const t = clientHarness({ fakeNow: 1000, statusResponse: (_request, status) => {
+    if (phase === 'failed') throw new Error('temporary status failure');
+    return phase === 'recovered' ? { ...status, branch: 'updated', additions: 8, deletions: 2 } : status;
+  } });
+  const panel = t.mount('shell.overlay');
+  try {
+    t.render(panel); await t.settle(); t.render(panel);
+    const tick = async ms => { t.advanceTime(ms); t.fireIntervals(900); await t.settle(); return textOf(t.render(panel)); };
+    phase = 'failed';
+    const failed = await tick(31000);
+    assert.match(failed, /main.*[+]268.*−141/);
+    assert.match(failed, /temporary status failure/);
+    const reads = t.calls.filter(call => call.method === 'status').length;
+    phase = 'recovered';
+    await tick(900);
+    assert.equal(t.calls.filter(call => call.method === 'status').length, reads, 'do not retry every poll');
+    const recovered = await tick(4500);
+    assert.match(recovered, /updated.*[+]8.*−2/);
+    assert.doesNotMatch(recovered, /temporary status failure/);
+  } finally { t.unmount(panel); }
+});
+
+test('a late poll does not replace the status read after a commit', async () => {
+  const poll = Promise.withResolvers();
+  let reads = 0;
+  const t = clientHarness({ fakeNow: 1000, statusResponse: (_request, status) => {
+    if (++reads === 2) return poll.promise;
+    return reads === 1 ? status : { ...status, additions: 0, deletions: 0 };
+  } });
+  const panel = t.mount('shell.overlay');
+  try {
+    t.render(panel); await t.settle(); t.render(panel);
+    t.advanceTime(31000); t.fireIntervals(900); await t.settle();
+    assert.equal(reads, 2, 'the scoped background query is pending');
+    const stats = dom => textOf(readVirtualDom(dom, node => node.props?.className === 'dgc-numbers'));
+    await readVirtualDom(t.render(panel), matchButton('Stage and commit all changes'))[0].props.onClick();
+    assert.equal(reads, 3, 'the commit gets a fresh query');
+    assert.match(stats(t.render(panel)), /[+]0.*−0/);
+    poll.resolve({ isRepository: true, branch: 'main', additions: 268, deletions: 141 });
+    await t.settle();
+    assert.match(stats(t.render(panel)), /[+]0.*−0/);
+  } finally { poll.resolve(); t.unmount(panel); }
+});
+
+test('initial status without a snapshot does not look like a clean worktree', async () => {
+  const pending = Promise.withResolvers();
+  const t = clientHarness({ statusResponse: () => pending.promise });
+  const panel = t.mount('shell.overlay');
+  try {
+    t.render(panel); await t.settle();
+    const text = textOf(t.render(panel));
+    assert.match(text, /Loading…/);
+    assert.doesNotMatch(text, /[+]0|−0/);
+  } finally { t.unmount(panel); pending.resolve(); }
+});
+
 test('background inventory and status polls publish only changed values', async () => {
   const cwd = '/example/repo-one';
   const children = [{ root: cwd + '/child', name: 'child', relativePath: 'child' }];
@@ -1258,6 +1349,85 @@ test('only checked subrepositories are shown and batched, and the last unchecked
   assert.deepEqual(names(reselected), ['tool']);
   assert.equal(batch(reselected).length, 1);
   t.unmount(tab); t.unmount(p);
+});
+
+test('ignore subpaths sits before the inventory and saves add, remove and default rules for the workspace', async () => {
+  const cwd = '/example/repo-one';
+  const rows = ['.agent-work/scratch', 'area/vendor/hidden', 'vendor-copy/kept'].map(relativePath =>
+    ({ root: cwd + '/' + relativePath, relativePath, name: relativePath.split('/').at(-1) }));
+  const delayedScan = Promise.withResolvers();
+  let holdNextGroupScan = false;
+  let staleGroup;
+  const t = clientHarness({ fakeNow: 1000, subrepositories: { [cwd]: rows }, workspaceResponse: (request, value) => {
+    if (!request.discover && holdNextGroupScan) {
+      holdNextGroupScan = false;
+      staleGroup = value;
+      return delayedScan.promise;
+    }
+    return value;
+  } });
+  const panel = t.mount('shell.overlay'), settings = t.mount('sidebar.right.pane.tab');
+  const button = (label) => readVirtualDom(t.render(settings), node => node.type === 'button' &&
+    (textOf(node) === label || node.props['aria-label'] === label))[0];
+  const input = () => readVirtualDom(t.render(settings), node => node.type === 'input' &&
+    node.props['aria-label'] === 'Directory name (e.g. .agent-work)')[0];
+  const listed = () => readVirtualDom(t.render(settings), node => node.type === 'li').map(row => textOf(row).trim());
+  const shown = () => readVirtualDom(t.render(panel), node => node.props?.className === 'dgc-repository-name').map(textOf);
+  const renderAfterSave = async () => { await t.settle(); t.render(settings); await t.settle(); t.render(panel); };
+  const ignoreWrites = () => t.calls.filter(call => call.method === 'saveSettings' && 'ignoredSubrepositoryDirs' in call.payload.patch);
+  try {
+    t.render(panel); await t.settle(); t.render(panel);
+    t.render(settings); await t.settle(); t.render(settings); await t.settle();
+    const overview = textOf(t.render(settings));
+    assert.ok(overview.indexOf('Include subrepositories') < overview.indexOf('Ignore subpaths (1)'));
+    assert.ok(overview.indexOf('Ignore subpaths (1)') < overview.indexOf('area/vendor/hidden'));
+    assert.deepEqual(listed(), ['area/vendor/hidden', 'vendor-copy/kept']);
+    t.advanceTime(900); t.fireIntervals(900); await t.settle();
+    const mainReads = () => t.calls.filter(call => call.method === 'status' && call.payload.cwd === cwd).length;
+    const beforeRulesChanged = mainReads();
+    holdNextGroupScan = true;
+    t.fireIntervals(30000); await t.settle();
+    assert.ok(staleGroup?.children.some(child => child.name === 'hidden'));
+    assert.equal(button('Ignore subpaths (1)').props['aria-expanded'], false);
+    button('Ignore subpaths (1)').props.onClick();
+    assert.equal(button('Ignore subpaths (1)').props['aria-expanded'], true);
+    input().props.onChange({ target: { value: 'area/vendor' } });
+    assert.equal(input().props['aria-invalid'], true);
+    assert.equal(button('Add').props.disabled, true);
+    input().props.onChange({ target: { value: ' .agent-work ' } });
+    assert.equal(button('Add').props.disabled, true, 'trimmed duplicates cannot be added');
+    input().props.onChange({ target: { value: ' vendor ' } });
+    input().props.onKeyDown({ key: 'Enter', nativeEvent: { isComposing: true } });
+    assert.equal(ignoreWrites().length, 0, 'Enter confirms the IME composition, not the setting');
+    input().props.onKeyDown({ key: 'Enter', nativeEvent: { isComposing: false }, preventDefault() {} });
+    await renderAfterSave();
+    assert.deepEqual(ignoreWrites().map(call => JSON.parse(JSON.stringify(call.payload))), [
+      { cwd, patch: { ignoredSubrepositoryDirs: ['.agent-work', 'vendor'] } },
+    ]);
+    assert.deepEqual(listed(), ['vendor-copy/kept']);
+    assert.deepEqual(shown(), ['kept']);
+    const groupReads = () => t.calls.filter(call => call.method === 'workspaceRepositories' && !call.payload.discover).length;
+    const beforeLateReply = groupReads();
+    delayedScan.resolve(staleGroup);
+    await t.settle();
+    assert.equal(groupReads(), beforeLateReply + 1, 'the stale scan cannot satisfy a new ruleset');
+    assert.deepEqual(shown(), ['kept']);
+    t.advanceTime(900); t.fireIntervals(900); await t.settle();
+    assert.equal(mainReads(), beforeRulesChanged + 1, 'rule changes invalidate status even with a fixed Git token');
+    await readVirtualDom(t.render(panel), matchButton('Commit all repositories'))[0].props.onClick();
+    assert.deepEqual(t.calls.filter(call => call.method === 'commit').map(call => call.payload.cwd), [cwd, cwd + '/vendor-copy/kept']);
+
+    button('Remove vendor').props.onClick(); await renderAfterSave();
+    assert.deepEqual(listed(), ['area/vendor/hidden', 'vendor-copy/kept']);
+    assert.deepEqual(shown(), ['hidden', 'kept']);
+    button('Remove .agent-work').props.onClick(); await renderAfterSave();
+    assert.deepEqual(listed(), ['.agent-work/scratch', 'area/vendor/hidden', 'vendor-copy/kept']);
+    assert.equal(button('Ignore subpaths (0)').props['aria-expanded'], true);
+    button('Restore defaults').props.onClick(); await renderAfterSave();
+    assert.equal(ignoreWrites().at(-1).payload.patch.ignoredSubrepositoryDirs, null);
+    assert.deepEqual(listed(), ['area/vendor/hidden', 'vendor-copy/kept']);
+    assert.deepEqual(shown(), ['hidden', 'kept']);
+  } finally { delayedScan.resolve(staleGroup); t.unmount(settings); t.unmount(panel); }
 });
 
 test('the batch button is hidden unless subrepositories are enabled and found', async (t) => {

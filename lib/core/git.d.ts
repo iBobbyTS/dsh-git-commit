@@ -45,6 +45,8 @@ export declare function preparedSnapshot(root: string, mode: 'all' | 'staged', c
     diff: string;
     clipped: boolean;
 }>;
+/** Exclude the exact repository entry (e.g. a gitlink) and all its descendants. */
+export declare function worktreeExclusionPathspecs(path: string): string[];
 /** Git reports untracked embedded worktrees as directory entries (a trailing slash). */
 export declare function untrackedWorktreeExclusions(root: string): Promise<string[]>;
 export declare function plannedMode(root: string): Promise<"staged" | "all">;

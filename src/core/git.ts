@@ -229,11 +229,21 @@ export async function preparedSnapshot(
   }
 }
 
+/** Exclude the exact repository entry (e.g. a gitlink) and all its descendants. */
+export function worktreeExclusionPathspecs(path: string) {
+  const escaped = path.replace(/[*?\[\]\\]/g, '\\$&')
+  // A literal prefix makes git add inspect ignored ancestors of even a negative
+  // pathspec: it can stage other files and then fail. An escaped first character
+  // forces glob matching from the root without widening this literal boundary.
+  const pattern = ':(top,exclude,glob)' + (escaped.startsWith('\\') ? escaped : '\\' + escaped)
+  return [pattern, pattern + '/**']
+}
+
 /** Git reports untracked embedded worktrees as directory entries (a trailing slash). */
 export async function untrackedWorktreeExclusions(root: string) {
   const raw = await git(root, ['ls-files', '--others', '--exclude-standard', '-z'])
   return raw.split('\0').filter((name) => name.endsWith('/'))
-    .map((name) => ':(top,exclude,literal)' + name.slice(0, -1))
+    .flatMap((name) => worktreeExclusionPathspecs(name.slice(0, -1)))
 }
 
 export async function plannedMode(root: string) {

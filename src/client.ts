@@ -8,18 +8,25 @@ import type {
   GitWorkspace,
   GitRepositoryEntry,
 } from './protocol.js'
-import { DEFAULT_MODEL_CONCURRENCY, DEFAULT_RETRY_COUNT, modelConcurrencyKey } from './protocol.js'
+import {
+  DEFAULT_IGNORED_SUBREPOSITORY_DIRS, DEFAULT_MODEL_CONCURRENCY, DEFAULT_RETRY_COUNT,
+  modelConcurrencyKey, normalizeIgnoredDirectoryName,
+} from './protocol.js'
 type Stop = () => void
 type TextError = string | { key: string; reason?: string }
 type Translator = (key: string, params?: object) => string
 type Position = { right: number; top: number | null; bottom?: number }
 type RepoStatus = Awaited<ReturnType<GitCommitApi['status']>>
-type WorkspaceSelection = Pick<GitCommitSettings, 'includeSubrepositories' | 'excludedSubrepositoryPaths'>
-type WorkspaceUpdate = { cwd: string } & ({ selection: WorkspaceSelection } | { preview: GitWorkspace })
+type WorkspaceSelection = Pick<GitCommitSettings, 'includeSubrepositories' | 'excludedSubrepositoryPaths' | 'ignoredSubrepositoryDirs'>
+type WorkspaceUpdate = { cwd: string } & ({ selection: WorkspaceSelection; rescan: boolean } | { preview: GitWorkspace })
+
+const sameDirectoryNames = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((name, i) => name === b[i])
 
 function sameWorkspace(a: GitWorkspace, b: GitWorkspace, compareInclusion = true) {
   return a.directory === b.directory && a.root === b.root && a.scanError === b.scanError &&
     (!compareInclusion || a.includeSubrepositories === b.includeSubrepositories) &&
+    sameDirectoryNames(a.ignoredSubrepositoryDirs, b.ignoredSubrepositoryDirs) &&
     a.children.length === b.children.length && a.children.every((child, i) => {
       const other = b.children[i]
       return child.root === other.root && child.relativePath === other.relativePath && child.name === other.name
@@ -100,6 +107,8 @@ const translations = {
     settingsTitle: 'Git 提交设置',
     settingsScope: 'Git 提交设置范围',
     notRepository: '当前目录不是 Git 仓库',
+    statusUnavailable: 'Git 状态不可用',
+    statusRefreshFailed: '未能刷新 Git 状态：{reason}',
     collapse: '折叠 Git 提交浮窗',
     committing: '正在提交更改',
     committingTitle: '正在提交更改…',
@@ -108,6 +117,14 @@ const translations = {
     commitSettings: '提交设置',
     commitAll: '提交所有',
     includeSubrepositories: '包含子仓库',
+    ignoreSubpaths: '忽略子路径',
+    ignoreSubpathsHint: '扫描时跳过任意层级同名目录。不扫描、也不自动暂存这些目录中的内容。',
+    ignoreSubpathsEmpty: '没有忽略的目录。',
+    ignoredDirectoryName: '目录名（如 .agent-work）',
+    invalidIgnoredDirectoryName: '请输入目录名，不要输入路径。',
+    addIgnoredDirectory: '添加',
+    removeIgnoredDirectory: '移除 {name}',
+    resetIgnoredDirectories: '恢复默认',
     subrepositories: '子仓库相对路径',
     noSubrepositories: '没有发现子仓库',
     scanFailed: '未能完整扫描子仓库：{reason}',
@@ -160,6 +177,8 @@ const translations = {
     settingsTitle: 'Git commit settings',
     settingsScope: 'Git commit settings scope',
     notRepository: 'Not a git repository',
+    statusUnavailable: 'Git status unavailable',
+    statusRefreshFailed: 'Could not refresh Git status: {reason}',
     collapse: 'Collapse Git commit',
     committing: 'Committing changes',
     committingTitle: 'Committing changes…',
@@ -168,6 +187,14 @@ const translations = {
     commitSettings: 'Commit settings',
     commitAll: 'Commit all repositories',
     includeSubrepositories: 'Include subrepositories',
+    ignoreSubpaths: 'Ignore subpaths',
+    ignoreSubpathsHint: 'Skip exact directory names at any depth. Skipped directories are neither scanned nor automatically staged in this group.',
+    ignoreSubpathsEmpty: 'No ignored directories.',
+    ignoredDirectoryName: 'Directory name (e.g. .agent-work)',
+    invalidIgnoredDirectoryName: 'Enter a directory name, not a path.',
+    addIgnoredDirectory: 'Add',
+    removeIgnoredDirectory: 'Remove {name}',
+    resetIgnoredDirectories: 'Restore defaults',
     subrepositories: 'Relative subrepository paths',
     noSubrepositories: 'No subrepositories found',
     scanFailed: 'Could not complete the subrepository scan: {reason}',
@@ -272,8 +299,18 @@ const CSS = `
       body[data-ds-dark-theme] .dgc-no-repo{color:#f4f6f9}
       .dgc-notice{font-size:11px;line-height:1.45;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}.dgc-error{color:var(--dsw-alias-state-error-primary)}
       .dgc-settings{padding:16px;height:100%;box-sizing:border-box;overflow:auto;display:flex;flex-direction:column;gap:13px;color:var(--dsw-alias-label-primary)}.dgc-settings h3{font-size:15px;margin:0 0 4px}
-      .dgc-field{display:flex;flex-direction:column;gap:6px;font-size:12px}.dgc-field textarea,.dgc-field select,.dgc-field input[type=number]{width:100%;box-sizing:border-box;min-height:34px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:7px;color:var(--dsw-alias-label-primary);padding:8px;font:inherit}.dgc-field textarea{min-height:92px;resize:vertical}
+      .dgc-field{display:flex;flex-direction:column;gap:6px;font-size:12px}.dgc-field textarea,.dgc-field select, .dgc-field input[type=number],.dgc-field input[type=text]{width:100%;box-sizing:border-box;min-height:34px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:7px;color:var(--dsw-alias-label-primary);padding:8px;font:inherit}.dgc-field textarea{min-height:92px;resize:vertical}
       .dgc-check{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px}.dgc-check input{accent-color:var(--dsw-alias-brand-primary)}.dgc-subtle{color:var(--dsw-alias-label-secondary);font-size:11px;overflow-wrap:anywhere}
+      .dgc-ignore-editor{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0}
+      .dgc-ignore-body{align-self:stretch;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:10px}
+      .dgc-ignore-chips,.dgc-ignore-add{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+      .dgc-ignore-chip{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;padding:2px 5px 2px 8px;border-radius:12px;background:var(--dsw-alias-bg-layer-1);font-size:11px}
+      .dgc-ignore-add input[type=text]{flex:1 1 140px;width:0;min-width:0}
+      .dgc-ignore-button{min-height:28px;padding:4px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer}
+      .dgc-ignore-button:disabled{opacity:.5;cursor:default}
+      .dgc-ignore-button:hover:not(:disabled),.dgc-ignore-button[aria-expanded=true]{background:var(--dsw-alias-bg-layer-2)}
+      .dgc-ignore-button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+      .dgc-ignore-chip .dgc-ignore-button{min-height:20px;padding:0 5px;border-color:transparent;background:transparent}
       .dgc-settings-divider{width:100%;border:0;border-top:1px solid var(--dsw-alias-border-l2);margin:2px 0}
       .dgc-repo-path{display:block;font:11px ui-monospace,Menlo,monospace;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;word-break:break-all}
       .dgc-save-error{color:var(--dsw-alias-state-error-primary)}
@@ -732,7 +769,7 @@ function apply(ctx: ClientContext) {
   }
   function useRepository(
     cwd: string | undefined, sessionId: string | undefined, workspaceCwd: string | undefined,
-    feedbackHovered: React.MutableRefObject<boolean>, workspaceIdentity = workspaceCwd,
+    feedbackHovered: React.MutableRefObject<boolean>, workspaceIdentity = workspaceCwd, statusPolicy?: string,
   ) {
     const [statusEntry, setStatusEntry] = React.useState<{
       cwd: string
@@ -762,14 +799,29 @@ function apply(ctx: ClientContext) {
     if (viewEpoch.current.cwd !== cwd || viewEpoch.current.sessionId !== sessionId || viewEpoch.current.workspaceIdentity !== workspaceIdentity)
       viewEpoch.current = { cwd, sessionId, workspaceIdentity, active: true }
     const scope = { cwd, ...(workspaceCwd ? { workspaceCwd } : {}) }
-    const latestScope = React.useRef(scope)
-    latestScope.current = scope
-    const setStatus = (status: RepoStatus) => {
-      if (cwd) setStatusEntry((current) => current?.cwd === cwd && sameStatus(current.data, status)
-        ? current : { cwd, data: status })
+    const latestScope = React.useRef({ request: scope, statusPolicy })
+    if (scope.cwd !== latestScope.current.request.cwd || scope.workspaceCwd !== latestScope.current.request.workspaceCwd ||
+      statusPolicy !== latestScope.current.statusPolicy)
+      latestScope.current = { request: scope, statusPolicy }
+    const statusRead = React.useRef(0)
+    const readStatus = async (readScope = latestScope.current) => {
+      const epoch = viewEpoch.current
+      const id = ++statusRead.current
+      const current = () => epoch.active && viewEpoch.current === epoch &&
+        readScope === latestScope.current && id === statusRead.current
+      try {
+        const status = await rpc('status', readScope.request)
+        if (!current()) return null
+        if (cwd) setStatusEntry((entry) => entry?.cwd === cwd && sameStatus(entry.data, status)
+          ? entry : { cwd, data: status })
+        setProblem('')
+        return { status }
+      } catch (error) {
+        if (!current()) return null
+        setProblem(errorMessage(error))
+        return { status: null }
+      }
     }
-    const scopeIsCurrent = (request: typeof scope) => request.cwd === latestScope.current.cwd &&
-      request.workspaceCwd === latestScope.current.workspaceCwd
     const showCommitResult = (result: GitCommitResult, id: number | null) => {
       if (id != null && handledCommitId.current === id) return
       if (id != null) handledCommitId.current = id
@@ -807,41 +859,42 @@ function apply(ctx: ClientContext) {
         return
       }
       let cancelled = false,
-        previousToken: number | null | undefined = undefined,
-        lastFull = 0,
-        reading = false,
-        notRepo = false
-      const refresh = async () => {
-        if (reading) return
-        reading = true
+        previousToken: number | null | undefined,
+        lastScope: typeof latestScope.current | undefined,
+        lastFull = -Infinity,
+        pollingToken = false,
+        readingScope: typeof latestScope.current | undefined,
+        notRepo = false,
+        retry = false
+      const refresh = async (token = previousToken) => {
         const request = latestScope.current
+        if (request === readingScope) return
+        readingScope = request
         try {
-          const status = await rpc('status', request)
-          if (!cancelled && scopeIsCurrent(request)) {
-            notRepo = status.isRepository === false
-            setStatus(status)
-            setProblem('')
-          }
-        } catch (error) {
-          if (!cancelled && scopeIsCurrent(request)) {
-            setStatusEntry(null)
-            setProblem(errorMessage(error))
-          }
-        } finally {
-          reading = false
+          const result = await readStatus(request)
+          // A superseded read never satisfies the new scope or consumes its token.
+          if (!result || cancelled || request !== latestScope.current) return
+          previousToken = token
+          lastScope = request
           lastFull = Date.now()
+          notRepo = result.status?.isRepository === false
+          retry = result.status === null
+        } finally {
+          if (readingScope === request) readingScope = undefined
         }
       }
       const tick = async () => {
-        if (cancelled) return
+        if (cancelled || pollingToken) return
         // Without a Git repository no need to launch Git every 900ms.
         // A 30s probe also detects a later `git init` in the same directory.
-        if (notRepo) {
+        if (notRepo && lastScope === latestScope.current) {
           if (Date.now() - lastFull >= 30000) await refresh()
           return
         }
+        pollingToken = true
         try {
           const { token, commitState } = await rpc('changeToken', { cwd })
+            .finally(() => { pollingToken = false })
           if (cancelled) return
           if (commitState) {
             if (lastObservedCommitId.current === null)
@@ -865,12 +918,10 @@ function apply(ctx: ClientContext) {
               commitState.id,
             )
           } else if (actionLock.current !== 'commit') setWorking(false)
-          if (previousToken !== token || Date.now() - lastFull > 30000) {
-            previousToken = token
-            await refresh()
-          }
+          if (lastScope !== latestScope.current || previousToken !== token ||
+            Date.now() - lastFull >= (retry ? 5000 : 30000)) await refresh(token)
         } catch {
-          if (Date.now() - lastFull > 5000) await refresh()
+          if (!cancelled && (lastScope !== latestScope.current || Date.now() - lastFull >= 5000)) await refresh()
         }
       }
       setStatusEntry(null)
@@ -953,13 +1004,7 @@ function apply(ctx: ClientContext) {
         const result = await rpc('commit', { ...scope, sessionId, ...(batch ? { batch: true } : {}) })
         if (viewEpoch.current !== epoch || !epoch.active) return
         showCommitResult(result, activeCommitId.current)
-        const request = latestScope.current
-        try {
-          const status = await rpc('status', request)
-          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setStatus(status)
-        } catch (error) {
-          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setProblem(errorMessage(error))
-        }
+        await readStatus()
       } catch (error) {
         if (viewEpoch.current === epoch && epoch.active)
           setNotice({ key: 'commitFailed', reason: errorMessage(error) })
@@ -983,13 +1028,7 @@ function apply(ctx: ClientContext) {
         if (kind === 'mergeAndDelete' && result.merged) setPushReady(true)
         // A status refresh failure must not turn a successful Git operation
         // into failure or replace its independent result notification.
-        const request = latestScope.current
-        try {
-          const status = await rpc('status', request)
-          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setStatus(status)
-        } catch (error) {
-          if (viewEpoch.current === epoch && epoch.active && scopeIsCurrent(request)) setProblem(errorMessage(error))
-        }
+        await readStatus()
       } catch (error) {
         if (viewEpoch.current === epoch && epoch.active)
           targetFeedback.show({ success: false, error: errorMessage(error) })
@@ -1075,12 +1114,12 @@ function apply(ctx: ClientContext) {
       )
     }
     return [
-        h(
+        data ? h(
           'div',
           { className: 'dgc-numbers' },
-          panelText(`+${data?.additions ?? 0}`, 'dgc-add'),
-          panelText(`−${data?.deletions ?? 0}`, 'dgc-del'),
-        ),
+          panelText(`+${data.additions}`, 'dgc-add'),
+          panelText(`−${data.deletions}`, 'dgc-del'),
+        ) : null,
         h(
           'div',
           { className: 'dgc-line dgc-actions' },
@@ -1153,7 +1192,7 @@ function apply(ctx: ClientContext) {
           openSettings ? settingsButton(openSettings) : null,
         ),
         problem
-          ? h('div', { className: 'dgc-notice dgc-error' }, panelText(problem))
+          ? h('div', { className: 'dgc-notice dgc-error', role: 'status' }, panelText(t('statusRefreshFailed', { reason: problem })))
           : null,
         notice
           ? h(
@@ -1233,11 +1272,11 @@ function apply(ctx: ClientContext) {
     ]
   }
 
-  function ChildRepository({ entry, label, workspaceCwd, sessionId, registry, feedbackHovered, floatingPreference }: {
+  function ChildRepository({ entry, label, workspaceCwd, sessionId, registry, feedbackHovered, floatingPreference, statusPolicy }: {
     entry: GitRepositoryEntry; label: string; workspaceCwd: string; sessionId: string; registry: RepositoryRegistry;
-    feedbackHovered: React.MutableRefObject<boolean>; floatingPreference: typeof visibility.value
+    feedbackHovered: React.MutableRefObject<boolean>; floatingPreference: typeof visibility.value; statusPolicy?: string
   }) {
-    const repository = useRepository(entry.root, sessionId, workspaceCwd, feedbackHovered)
+    const repository = useRepository(entry.root, sessionId, workspaceCwd, feedbackHovered, workspaceCwd, statusPolicy)
     const latest = React.useRef(repository)
     latest.current = repository
     React.useLayoutEffect(() => {
@@ -1251,7 +1290,7 @@ function apply(ctx: ClientContext) {
       h('section', { className: 'dgc-repository', 'aria-label': entry.relativePath },
         h('div', { className: 'dgc-repository-name', title: entry.relativePath }, panelText(label)),
         h('div', { className: 'dgc-branch', title: repository.data?.isRepository ? repository.data.branch : undefined },
-          panelText(repository.data?.isRepository ? repository.data.branch : t('loading'))),
+          panelText(repository.data?.isRepository ? repository.data.branch : t(repository.problem ? 'statusUnavailable' : 'loading'))),
         ...repositoryContent(repository, floatingPreference),
       ),
     )
@@ -1299,6 +1338,7 @@ function apply(ctx: ClientContext) {
     const group = groupEntry && groupEntry.cwd === cwd ? groupEntry.group : null
     const children = group?.includeSubrepositories ? group.children : []
     const workspaceCwd = group?.includeSubrepositories ? group.directory : undefined
+    const statusPolicy = workspaceCwd ? JSON.stringify(group?.ignoredSubrepositoryDirs) : undefined
     const feedbackHovered = React.useRef(false)
     const view = React.useRef({ cwd, sessionId, registry: new Map() as RepositoryRegistry, batching: false })
     if (view.current.cwd !== cwd || view.current.sessionId !== sessionId) {
@@ -1313,7 +1353,7 @@ function apply(ctx: ClientContext) {
     }, [])
     const [windowNotice, setNotice] = React.useState<TextError>('')
     // Changing the group's action scope does not change the main repository's identity.
-    const main = useRepository(group?.root ?? cwd, sessionId, group?.root ? workspaceCwd : undefined, feedbackHovered, cwd)
+    const main = useRepository(group?.root ?? cwd, sessionId, group?.root ? workspaceCwd : undefined, feedbackHovered, cwd, statusPolicy)
     const data = main.data?.isRepository ? main.data : null
     const hasMain = group ? group.root !== null : !!data
     const isNonGit = !children.length && (group ? !hasMain : main.data?.isRepository === false)
@@ -1324,6 +1364,8 @@ function apply(ctx: ClientContext) {
       let active = true
       let reading = false
       let revision = 0
+      let rescanPending = false
+      let currentRules: readonly string[] | undefined
       let discovery: GitWorkspace | undefined
       let awaitingPreview: WorkspaceSelection | undefined
       setGroupError('')
@@ -1332,7 +1374,7 @@ function apply(ctx: ClientContext) {
         setGroupEntry((current) => current?.cwd === cwd && sameWorkspace(current.group, group) ? current : { cwd, group })
         setGroupError(group.scanError ?? '')
       }
-      const applySelection = ({ includeSubrepositories, excludedSubrepositoryPaths }: WorkspaceSelection) => {
+      const applySelection = ({ includeSubrepositories, excludedSubrepositoryPaths, ignoredSubrepositoryDirs }: WorkspaceSelection) => {
         const source = discovery
         if (!includeSubrepositories) setGroupError('')
         else if (source) setGroupError(source.scanError ?? '')
@@ -1340,40 +1382,61 @@ function apply(ctx: ClientContext) {
           const base = source ?? (current?.cwd === cwd ? current.group : undefined)
           if (!base) return current
           const excluded = new Set(excludedSubrepositoryPaths)
-          const children = includeSubrepositories ? base.children.filter((child) => !excluded.has(child.relativePath)) : []
-          const group = { ...base, includeSubrepositories, children, scanError: includeSubrepositories ? base.scanError : undefined }
+          const ignored = new Set(ignoredSubrepositoryDirs)
+          const children = includeSubrepositories ? base.children.filter((child) =>
+            !excluded.has(child.relativePath) && !child.relativePath.split('/').some((part) => ignored.has(part))) : []
+          const matchesRules = sameDirectoryNames(base.ignoredSubrepositoryDirs, ignoredSubrepositoryDirs)
+          const group = { ...base, includeSubrepositories, ignoredSubrepositoryDirs, children,
+            scanError: includeSubrepositories && matchesRules ? base.scanError : undefined }
           return current?.cwd === cwd && sameWorkspace(current.group, group) ? current : { cwd, group }
         })
       }
-      const onWorkspaceUpdate = (update: WorkspaceUpdate) => {
-        if (update.cwd !== cwd) return
-        if ('preview' in update) {
-          discovery = update.preview
-          if (!awaitingPreview) return
-          applySelection(awaitingPreview)
-          awaitingPreview = undefined
-        } else {
-          // Apply a saved preference to the existing discovery without restarting polling.
-          revision++
-          awaitingPreview = update.selection.includeSubrepositories && !discovery ? update.selection : undefined
-          applySelection(update.selection)
+      const refresh = async (rescan = false) => {
+        if (reading) {
+          rescanPending ||= rescan
+          return
         }
-      }
-      workspaceUpdates.add(onWorkspaceUpdate)
-      const refresh = async () => {
-        if (reading) return
         reading = true
         const startedAtRevision = revision
         try {
           const group = await rpc('workspaceRepositories', { cwd })
           if (active && revision === startedAtRevision) {
             awaitingPreview = undefined
+            currentRules = group.ignoredSubrepositoryDirs
+            if (discovery && !sameDirectoryNames(discovery.ignoredSubrepositoryDirs, currentRules)) discovery = undefined
             updateGroup(group)
           }
         } catch (error) {
           if (active && revision === startedAtRevision) setGroupError(errorMessage(error))
-        } finally { reading = false }
+        } finally {
+          reading = false
+          if (active && rescanPending) {
+            rescanPending = false
+            void refresh()
+          }
+        }
       }
+      const onWorkspaceUpdate = (update: WorkspaceUpdate) => {
+        if (update.cwd !== cwd) return
+        if ('preview' in update) {
+          if (currentRules && !sameDirectoryNames(update.preview.ignoredSubrepositoryDirs, currentRules)) return
+          discovery = update.preview
+          if (!awaitingPreview) return
+          applySelection(awaitingPreview)
+          awaitingPreview = undefined
+        } else {
+          revision++
+          currentRules = update.selection.ignoredSubrepositoryDirs
+          if (update.rescan) {
+            discovery = undefined
+            setGroupError('')
+          }
+          awaitingPreview = update.selection.includeSubrepositories && !discovery ? update.selection : undefined
+          applySelection(update.selection)
+          if (update.rescan) void refresh(true)
+        }
+      }
+      workspaceUpdates.add(onWorkspaceUpdate)
       void refresh()
       const interval = setInterval(() => { void refresh() }, 30000)
       return () => {
@@ -1599,7 +1662,7 @@ function apply(ctx: ClientContext) {
     const nameCounts = new Map<string, number>()
     for (const { name } of children) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
     const divider = () => h('hr', { className: 'dgc-repository-divider' })
-    const branchTitle = data?.branch ?? 'Git…'
+    const branchTitle = data?.branch ?? t(main.problem ? 'statusUnavailable' : 'loading')
     return h('div', { className: 'dgc-root', style: location, ref: rootRef },
       h('div', {
         className: 'dgc-card' + (collapsed ? ' dgc-card-collapsed' : isNonGit ? ' dgc-card-no-repo' : children.length ? ' dgc-card-multi' : ''),
@@ -1632,13 +1695,57 @@ function apply(ctx: ClientContext) {
       children.length && workspaceCwd ? h('div', { className: 'dgc-repository-list', hidden: collapsed },
         ...children.map((entry) => h(ChildRepository, {
           key: entry.root, entry, label: nameCounts.get(entry.name) === 1 ? entry.name : entry.relativePath,
-          workspaceCwd, sessionId, registry: view.current.registry, feedbackHovered, floatingPreference,
+          workspaceCwd, sessionId, registry: view.current.registry, feedbackHovered, floatingPreference, statusPolicy,
         })),
       ) : null,
       !collapsed && (groupError || windowNotice) ? h('div', { className: 'dgc-notice dgc-error', role: 'alert' },
         panelText(groupError ? t('scanFailed', { reason: groupError }) : errorText(windowNotice)),
       ) : null,
       ),
+    )
+  }
+
+  function IgnoreSubpaths({ names, save }: { names: string[]; save: (value: string[] | null) => void }) {
+    const [open, setOpen] = React.useState(false)
+    const [draft, setDraft] = React.useState('')
+    const name = normalizeIgnoredDirectoryName(draft)
+    const invalid = draft.trim() !== '' && !name
+    const canAdd = !!name && !names.includes(name)
+    const add = () => {
+      if (!name || !canAdd) return
+      save([...names, name])
+      setDraft('')
+    }
+    const button = 'dgc-ignore-button'
+    return h('div', { className: 'dgc-ignore-editor' },
+      h('button', { type: 'button', className: button, 'aria-expanded': open, onClick: () => setOpen(!open) },
+        `${t('ignoreSubpaths')} (${names.length})`),
+      open ? h('div', { className: 'dgc-field dgc-ignore-body' },
+        h('div', { className: 'dgc-subtle' }, t('ignoreSubpathsHint')),
+        h('div', { className: 'dgc-ignore-chips' }, names.length ? names.map((dir) =>
+          h('span', { key: dir, className: 'dgc-ignore-chip' }, h('code', { className: 'dgc-repo-path' }, dir),
+            h('button', {
+              type: 'button', className: button,
+              title: t('removeIgnoredDirectory', { name: dir }), 'aria-label': t('removeIgnoredDirectory', { name: dir }),
+              onClick: () => save(names.filter((entry) => entry !== dir)),
+            }, '×')),
+        ) : h('span', { className: 'dgc-subtle' }, t('ignoreSubpathsEmpty'))),
+        h('div', { className: 'dgc-ignore-add' },
+          h('input', {
+            type: 'text', value: draft, placeholder: t('ignoredDirectoryName'),
+            'aria-label': t('ignoredDirectoryName'), 'aria-invalid': invalid,
+            onChange: (event: React.ChangeEvent<HTMLInputElement>) => setDraft(event.target.value),
+            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+              if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return
+              event.preventDefault()
+              add()
+            },
+          }),
+          h('button', { type: 'button', className: button, disabled: !canAdd, onClick: add }, t('addIgnoredDirectory')),
+          h('button', { type: 'button', className: button, onClick: () => save(null) }, t('resetIgnoredDirectories')),
+        ),
+        invalid ? h('span', { className: 'dgc-subtle', role: 'status' }, t('invalidIgnoredDirectoryName')) : null,
+      ) : null,
     )
   }
 
@@ -1655,6 +1762,7 @@ function apply(ctx: ClientContext) {
     const [defaultModel, setDefaultModel] =
       React.useState<ModelSelection | null>(null)
     const [preview, setPreview] = React.useState<{ cwd: string; value?: GitWorkspace; error?: string } | null>(null)
+    const [previewRevision, rescanPreview] = React.useState(0)
     const [limitDraft, setLimitDraft] = React.useState<{ key: string; text: string } | null>(null)
     const [retryDraft, setRetryDraft] = React.useState<string | null>(null)
     const [loadError, setLoadError] = React.useState('')
@@ -1724,14 +1832,16 @@ function apply(ctx: ClientContext) {
       void refresh()
       const interval = setInterval(() => { void refresh() }, 30000)
       return () => { active = false; clearInterval(interval) }
-    }, [cwd, activeTab])
+    }, [cwd, activeTab, previewRevision])
     React.useEffect(() => {
       let active = true
       const saver = createAutoSaver(
         async (patch) => {
           const value = await rpc('saveSettings', { cwd, patch })
-          if (Object.hasOwn(patch, 'includeSubrepositories') || Object.hasOwn(patch, 'subrepositorySelection'))
-            publishWorkspaceUpdate({ cwd, selection: value })
+          const rescan = Object.hasOwn(patch, 'ignoredSubrepositoryDirs')
+          if (rescan || Object.hasOwn(patch, 'includeSubrepositories') || Object.hasOwn(patch, 'subrepositorySelection'))
+            publishWorkspaceUpdate({ cwd, selection: value, rescan })
+          if (active && rescan) rescanPreview((revision) => revision + 1)
           return value
         },
         (error) => {
@@ -1949,7 +2059,13 @@ function apply(ctx: ClientContext) {
       setSaveError('')
       saverRef.current?.update('subrepositorySelection', { [path]: selected }, true)
     }
-    const visiblePreview = preview?.cwd === cwd ? preview : null
+    const saveIgnoredDirectories = (value: string[] | null) => {
+      setForm((current) => current && { ...current, ignoredSubrepositoryDirs: value ?? [...DEFAULT_IGNORED_SUBREPOSITORY_DIRS] })
+      setSaveError('')
+      saverRef.current?.update('ignoredSubrepositoryDirs', value, true)
+    }
+    const visiblePreview = preview?.cwd === cwd && (!preview?.value || !form ||
+      sameDirectoryNames(preview.value.ignoredSubrepositoryDirs, form.ignoredSubrepositoryDirs)) ? preview : null
     const excludedPaths = new Set(form?.excludedSubrepositoryPaths)
     const repositoryPaths = !form || !cwd ? [] : [
       h('code', { className: 'dgc-repo-path', key: 'path' }, form.root ?? visiblePreview?.value?.directory ?? cwd),
@@ -1960,6 +2076,7 @@ function apply(ctx: ClientContext) {
         }),
         t('includeSubrepositories'),
       ),
+      h(IgnoreSubpaths, { key: `ignore-${cwd}`, names: form.ignoredSubrepositoryDirs, save: saveIgnoredDirectories }),
       visiblePreview?.value?.children.length ? h('ul', {
         key: 'subrepository-paths', className: 'dgc-path-list',
         'aria-label': t('subrepositories'), title: visiblePreview.value.directory,

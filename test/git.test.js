@@ -383,7 +383,7 @@ test('non-Git workspaces expose a neutral status and editable global settings wi
     assert.deepEqual(await service.changeToken({cwd}),{token:null,commitState:null});
     assert.deepEqual(await service.settings({cwd}),{
       globalInstruction:'',repositoryInstruction:'',inheritGlobal:true,model:null,repositoryModel:null,autoHideNonGit:false,showTokenDetails:false,countdownColor:'#f59e0b',floatingPosition:null,
-      isRepository:false,root:null,includeSubrepositories:true,excludedSubrepositoryPaths:[],modelConcurrency:{},retryCount:1,
+      isRepository:false,root:null,includeSubrepositories:true,excludedSubrepositoryPaths:[],ignoredSubrepositoryDirs:['.agent-work'],modelConcurrency:{},retryCount:1,
     });
     const saved=await service.saveSettings({cwd,patch:{globalInstruction:'No scope',model:{provider:'mock',model:'x'}}});
     assert.equal(saved.isRepository,false);

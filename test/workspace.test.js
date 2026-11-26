@@ -107,6 +107,86 @@ test('workspace checkbox edits preserve independent paths, preview unchecked roo
   assert.equal((await service.commit({ cwd: unchecked, message: 'test: direct commit still works' })).success, true);
 }));
 
+test('ignored directory names prune any depth and protect grouped staging without changing explicit staging', async () => fixture(async (base, service) => {
+  const main = await repo(join(base, 'workspace'));
+  const own = 'areas/cache';
+  await mkdir(join(main, own), { recursive: true });
+  await writeFile(join(main, own, 'tracked'), 'original\n');
+  await git(main, ['add', '--', own + '/tracked']);
+  await git(main, ['commit', '-m', 'track a file in a future ignored directory']);
+  const [ignored, decoy, scratch] = await Promise.all([
+    repo(join(main, own, 'repo')),
+    repo(join(main, 'cache-copy', 'repo')),
+    repo(join(main, 'areas', '.agent-work', 'scratch')),
+  ]);
+  await mkdir(join(main, own, 'invalid'), { recursive: true });
+  await writeFile(join(main, own, 'invalid', '.git'), 'invalid git marker\n');
+  const preview = () => service.workspaceRepositories({ cwd: main, discover: true });
+  const group = () => service.workspaceRepositories({ cwd: main });
+  const save = patch => service.saveSettings({ cwd: main, patch });
+  const baseline = await preview();
+  assert.deepEqual(baseline.ignoredSubrepositoryDirs, ['.agent-work']);
+  assert.deepEqual(baseline.children.map(child => child.root), [ignored, decoy]);
+  assert.match(baseline.scanError, /invalid/);
+  await save({ subrepositorySelection: { 'areas/cache/repo': false } });
+  assert.deepEqual((await save({ ignoredSubrepositoryDirs: [' .agent-work ', 'cache', 'cache'] })).ignoredSubrepositoryDirs, ['.agent-work', 'cache']);
+  const pruned = await preview();
+  assert.deepEqual(pruned.children.map(child => child.root), [decoy], 'even the preview skips ignored names, not prefixes');
+  assert.equal(pruned.scanError, undefined, 'the invalid .git under the ignored directory is not visited');
+  assert.deepEqual((await new InstructionStore(join(base, 'settings.json')).get(main)).ignoredSubrepositoryDirs, ['.agent-work', 'cache']);
+  assert.deepEqual((await service.settings({ cwd: ignored })).ignoredSubrepositoryDirs, ['.agent-work'], 'rules are workspace-local');
+  for (const invalid of [['areas/cache'], ['..'], ['cache\\repo'], [2]])
+    await assert.rejects(save({ ignoredSubrepositoryDirs: invalid }), /directory name/);
+
+  await writeFile(join(main, own, 'tracked'), 'ignore this worktree edit\n');
+  await writeFile(join(main, 'file.txt'), 'ordinary edit\n');
+  const grouped = { cwd: main, workspaceCwd: main };
+  const status = await service.status(grouped);
+  assert.deepEqual([status.additions, status.deletions], [1, 1]);
+  assert.match((await service.commit({ cwd: ignored, workspaceCwd: main, message: 'test: deny ignored target' })).error, /no longer a repository/);
+  assert.equal((await service.status({ cwd: ignored })).isRepository, true, 'opening it directly is unaffected');
+  const result = await service.commit({ ...grouped, message: 'test: commit ordinary edit' });
+  assert.equal(result.success, true, result.error);
+  assert.equal(await git(main, ['show', 'HEAD:' + own + '/tracked']), 'original\n');
+  await git(main, ['add', '--', own + '/tracked']);
+  const explicit = await service.commit({ ...grouped, message: 'test: commit explicitly staged file' });
+  assert.equal(explicit.success, true, explicit.error);
+  assert.equal(explicit.scope, 'staged');
+  assert.equal(await git(main, ['show', 'HEAD:' + own + '/tracked']), 'ignore this worktree edit\n');
+
+  await save({ ignoredSubrepositoryDirs: [] });
+  assert.deepEqual((await preview()).children.map(child => child.root), [scratch, ignored, decoy]);
+  assert.deepEqual((await group()).children.map(child => child.root), [scratch, decoy], 'checkbox choice survives hiding and showing');
+  await save({ ignoredSubrepositoryDirs: null, includeSubrepositories: false });
+  assert.deepEqual((await group()).children, []);
+  assert.deepEqual((await preview()).children.map(child => child.root), [ignored, decoy]);
+}));
+
+test('group staging excludes nested roots under ignored directories without a partial add failure', async () => fixture(async (base, service) => {
+  const main = await repo(join(base, 'workspace'));
+  const nested = 'ignored/tool[1]';
+  await mkdir(join(main, nested), { recursive: true });
+  await writeFile(join(main, '.gitignore'), '/ignored/\n');
+  await writeFile(join(main, nested, 'legacy.txt'), 'tracked before becoming a nested repo\n');
+  await git(main, ['add', '.gitignore']);
+  await git(main, ['add', '-f', '--', ':(literal)' + nested + '/legacy.txt']);
+  await git(main, ['commit', '-m', 'track a file below the ignored directory']);
+  const child = await repo(join(main, nested));
+  await writeFile(join(child, 'legacy.txt'), 'belongs to the nested root now\n');
+  await writeFile(join(main, 'file.txt'), 'main edit\n');
+
+  const workspace = await service.workspaceRepositories({ cwd: main });
+  assert.deepEqual(workspace.children.map(({ relativePath }) => relativePath), [nested]);
+  const status = await service.status({ cwd: main, workspaceCwd: main });
+  assert.deepEqual([status.branch, status.additions, status.deletions], ['main', 1, 1]);
+  const result = await service.commit({ cwd: main, workspaceCwd: main, message: 'test: commit only the main edit' });
+  assert.equal(result.success, true, result.error);
+  assert.equal(result.scope, 'all');
+  assert.equal(await git(main, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD']), 'file.txt\n');
+  assert.equal(await git(main, ['show', 'HEAD:' + nested + '/legacy.txt']), 'tracked before becoming a nested repo\n');
+  assert.equal(await git(main, ['diff', '--cached', '--name-only']), '');
+}));
+
 test('group commits resolve each target independently and do not automatically stage an embedded Git root', async () => {
   const seen = new Map();
   const selections = new Map();

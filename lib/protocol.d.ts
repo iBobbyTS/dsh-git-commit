@@ -28,12 +28,16 @@ export interface GitWorkspace {
     directory: string;
     root: string | null;
     includeSubrepositories: boolean;
+    /** Directory-name rules used by this inventory. */
+    ignoredSubrepositoryDirs: string[];
     /** Selected children for the panel; all discovered children for a settings preview. */
     children: GitRepositoryEntry[];
     scanError?: string;
 }
 export declare const DEFAULT_MODEL_CONCURRENCY = 4;
 export declare const DEFAULT_RETRY_COUNT = 1;
+export declare const DEFAULT_IGNORED_SUBREPOSITORY_DIRS: readonly [".agent-work"];
+export declare function normalizeIgnoredDirectoryName(value: unknown): string | undefined;
 export declare const modelConcurrencyKey: ({ provider, model }: GitModelSelection) => string;
 /** Provider usage totals and local monotonic timings across at most two LLM calls. */
 export interface GitCommitLlmMetrics {
@@ -99,6 +103,8 @@ export interface GitCommitSettings {
     includeSubrepositories: boolean;
     /** Unchecked workspace-relative paths; missing paths are selected by default. */
     excludedSubrepositoryPaths: string[];
+    /** Literal directory names pruned at any depth in the current workspace. */
+    ignoredSubrepositoryDirs: string[];
     /** True for a Git working tree; false for global-only settings in ordinary directories. */
     isRepository: boolean;
     /** Canonical Git root, or null outside a repository. */
@@ -160,6 +166,8 @@ export interface GitCommitApi {
             modelConcurrency?: Record<string, number>;
             /** Changed workspace-relative paths only; true selects a child, false excludes it. */
             subrepositorySelection?: Record<string, boolean>;
+            /** Replace the workspace's ignored directory names, or null to restore defaults. */
+            ignoredSubrepositoryDirs?: string[] | null;
         };
     }): Promise<GitCommitSettings>;
     models(): Promise<{

@@ -113,6 +113,7 @@ export declare class GitCommitService {
         retryCount: number;
         modelConcurrency: Record<string, number>;
         excludedSubrepositoryPaths: string[];
+        ignoredSubrepositoryDirs: string[];
     }>;
     saveSettings(request?: Request): Promise<{
         isRepository: boolean;
@@ -139,6 +140,7 @@ export declare class GitCommitService {
         retryCount: number;
         modelConcurrency: Record<string, number>;
         excludedSubrepositoryPaths: string[];
+        ignoredSubrepositoryDirs: string[];
     }>;
     models(): Promise<{
         models: {
