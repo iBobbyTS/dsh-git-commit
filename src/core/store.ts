@@ -57,7 +57,7 @@ const isSubrepositoryPath = (value: unknown): value is string =>
   value.split('/').every((part) => part && part !== '.' && part !== '..')
 
 const workspaceSettings = (value: unknown) => ({
-  includeSubrepositories: value === true || (plain(value) && value.includeSubrepositories === true),
+  includeSubrepositories: value !== false && !(plain(value) && value.includeSubrepositories === false),
   excludedSubrepositoryPaths: plain(value) && Array.isArray(value.excludedSubrepositoryPaths)
     ? value.excludedSubrepositoryPaths.filter(isSubrepositoryPath)
     : [],
@@ -299,8 +299,7 @@ export class InstructionStore {
           workspace.excludedSubrepositoryPaths = [...excluded].sort()
         }
         if (workspace.excludedSubrepositoryPaths.length) data.workspaces[directory] = workspace
-        else if (workspace.includeSubrepositories) data.workspaces[directory] = true
-        else delete data.workspaces[directory]
+        else data.workspaces[directory] = workspace.includeSubrepositories
       }
       if ('retryCount' in patch) {
         if (!validRetryCount(patch.retryCount))

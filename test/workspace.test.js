@@ -47,20 +47,37 @@ test('recursive preview finds independent roots with duplicate names, but not li
   await git(main, ['-c', 'protocol.file.allow=always', 'submodule', 'add', source, 'module']);
   await git(main, ['worktree', 'add', '-b', 'linked', join(main, 'linked')]);
   await symlink(source, join(main, 'symlink'), 'dir');
-  assert.deepEqual((await service.workspaceRepositories({ cwd: main })).children, []);
+  const inventory = await service.workspaceRepositories({ cwd: main });
+  assert.equal(inventory.includeSubrepositories, true);
   const preview = await service.workspaceRepositories({ cwd: main, discover: true });
+  assert.deepEqual(inventory, preview);
   assert.equal(preview.root, main);
   assert.equal(preview.scanError, undefined);
   assert.deepEqual(preview.children.map(({ name, relativePath }) => [name, relativePath]), [
     ['shared', 'area-a/shared'], ['shared', 'area-b/shared'], ['only', 'single/deep/only'],
   ]);
+}));
+
+test('non-Git workspace inclusion defaults on and persists explicit opt-outs without exclusions', async () => fixture(async (base, service) => {
   const plain = join(base, 'parent');
   const child = await repo(join(plain, 'area', 'repo'));
-  await service.saveSettings({ cwd: plain, patch: { includeSubrepositories: true } });
   assert.equal((await service.settings({ cwd: plain })).includeSubrepositories, true);
-  assert.equal((await service.settings({ cwd: child })).includeSubrepositories, false);
-  assert.equal((await service.workspaceRepositories({ cwd: plain })).root, null);
-  assert.deepEqual((await service.workspaceRepositories({ cwd: plain })).children.map(x => x.root), [child]);
+  const inventory = await service.workspaceRepositories({ cwd: plain });
+  assert.equal(inventory.root, null);
+  assert.deepEqual(inventory.children.map(entry => entry.root), [child]);
+  await writeFile(join(child, 'file.txt'), 'changed from non-Git workspace\n');
+  assert.equal((await service.commit({ cwd: child, workspaceCwd: plain, batch: true, message: 'test: non-Git workspace batch' })).success, true);
+
+  const disabled = await service.saveSettings({ cwd: plain, patch: { includeSubrepositories: false } });
+  assert.equal(disabled.includeSubrepositories, false);
+  assert.deepEqual(disabled.excludedSubrepositoryPaths, []);
+  assert.equal((await new InstructionStore(join(base, 'settings.json')).get(null, { directory: plain })).includeSubrepositories, false);
+  assert.equal((await service.settings({ cwd: child })).includeSubrepositories, true, 'the child workspace has its own default');
+  assert.deepEqual((await service.workspaceRepositories({ cwd: plain })).children, []);
+  assert.deepEqual((await service.workspaceRepositories({ cwd: plain, discover: true })).children.map(entry => entry.root), [child]);
+  assert.match((await service.commit({ cwd: child, workspaceCwd: plain, batch: true, message: 'test: disabled batch' })).error, /not enabled/);
+  await service.saveSettings({ cwd: plain, patch: { includeSubrepositories: true } });
+  assert.deepEqual((await service.workspaceRepositories({ cwd: plain })).children.map(entry => entry.root), [child]);
 }));
 
 test('workspace checkbox edits preserve independent paths, preview unchecked roots, and gate grouped operations', async () => fixture(async (base, service) => {
@@ -76,6 +93,7 @@ test('workspace checkbox edits preserve independent paths, preview unchecked roo
     service.saveSettings({ cwd: main, patch: { subrepositorySelection: { [path]: false } } })));
   assert.deepEqual((await service.workspaceRepositories({ cwd: main })).children, []);
   await service.saveSettings({ cwd: main, patch: { includeSubrepositories: false } });
+  assert.equal((await service.settings({ cwd: main })).includeSubrepositories, false);
   await service.saveSettings({ cwd: main, patch: { includeSubrepositories: true, subrepositorySelection: { 'area-b/tool': true } } });
   assert.deepEqual((await service.settings({ cwd: main })).excludedSubrepositoryPaths, ['area-a/tool']);
   assert.deepEqual((await service.settings({ cwd: unchecked })).excludedSubrepositoryPaths, []);

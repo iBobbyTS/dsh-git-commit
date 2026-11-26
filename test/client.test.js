@@ -78,10 +78,11 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
   const repoConfig = { repositoryInstruction: 'Repository', inheritGlobal: true, repositoryModel: initialRepositoryModel };
   const calls = [];
   const includes = { ...includeSubrepositories };
+  const includesChildren = cwd => includes[cwd] !== false;
   const excludedPaths = new Map();
   const childRoots = new Set(Object.values(subrepositories).flat().map(entry => entry.root));
   const isRepo = cwd => cwd?.includes('repo-one') || childRoots.has(cwd);
-  const settingsFor = cwd => ({ ...saved, modelConcurrency: saved.modelConcurrency ?? {}, includeSubrepositories: includes[cwd] === true,
+  const settingsFor = cwd => ({ ...saved, modelConcurrency: saved.modelConcurrency ?? {}, includeSubrepositories: includesChildren(cwd),
     excludedSubrepositoryPaths: [...(excludedPaths.get(cwd) ?? [])],
     ...(isRepo(cwd) ? { ...repoConfig, isRepository: true, root: cwd } : { repositoryInstruction:'',inheritGlobal:true,repositoryModel:null,isRepository:false,root:null }),
   });
@@ -182,9 +183,9 @@ function clientHarness({ initial = 'one', failSave = false, initialHide = false,
         : {isRepository:false,root:null};
       else if(method==='settings') value=settingsFor(payload.cwd);
       else if(method==='workspaceRepositories') value={directory:payload.cwd,root:isRepo(payload.cwd)?payload.cwd:null,
-        includeSubrepositories:includes[payload.cwd]===true,
+        includeSubrepositories:includesChildren(payload.cwd),
         children:(subrepositories[payload.cwd] ?? []).filter(child =>
-          payload.discover || (includes[payload.cwd] && !excludedPaths.get(payload.cwd)?.has(child.relativePath)))};
+          payload.discover || (includesChildren(payload.cwd) && !excludedPaths.get(payload.cwd)?.has(child.relativePath)))};
       else if(method==='models')value={models:catalogModels,defaultModel:dshDefaultModel};
       else if(method==='saveSettings'){
         if(failSave)throw new Error('Permission denied');
@@ -1075,34 +1076,76 @@ test('default branches hide merge action and late follow-up responses do not lea
   t.unmount(pill);
 });
 
-test('the settings preview lists relative paths and the enabled overlay disambiguates child names', async () => {
-  const cwd = '/example/plain-directory';
+test('Git workspaces show discovered child rows by default and disambiguate repeated names', async () => {
+  const cwd = '/example/repo-one';
   const entries = ['apps/tool', 'other/tool', 'deep/unique'].map(relativePath => ({
     root: cwd + '/' + relativePath, relativePath, name: relativePath.split('/').at(-1),
   }));
-  const t = clientHarness({initial:'two',subrepositories:{[cwd]:entries}});
+  const t = clientHarness({subrepositories:{[cwd]:entries}});
   const p = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
   t.render(p); await t.settle(); t.render(tab); await t.settle();
   switchTab(t.render, tab, 'Repository'); await t.settle();
   const repoSettings = t.render(tab);
   assert.deepEqual(readVirtualDom(repoSettings,n=>n.type==='li').map(row => textOf(readVirtualDom(row, node => node.type === 'code')[0])), ['apps/tool','other/tool','deep/unique']);
-  assert.equal(readVirtualDom(t.render(p),n=>n.type==='section').length, 0);
   const toggle=readVirtualDom(repoSettings,n=>n.type==='label'&&textOf(n).includes('Include subrepositories'))[0].children[0];
-  assert.equal(toggle.props.checked, false);
-  toggle.props.onChange({target:{checked:true}});
-  await t.settle(); t.render(p); await t.settle(); t.render(p); await t.settle();
+  assert.equal(toggle.props.checked, true);
   const visible=t.render(p);
   assert.deepEqual(readVirtualDom(visible,n=>n.props?.className==='dgc-repository-name').map(textOf),['apps/tool','other/tool','unique']);
-  assert.equal(readVirtualDom(visible,n=>n.props?.className==='dgc-repository-divider').length, 3);
+  assert.equal(readVirtualDom(visible,n=>n.props?.className==='dgc-repository-divider').length, entries.length + 1);
   assert.doesNotMatch(textOf(visible), /Not a git repository/);
   t.unmount(tab);t.unmount(p);
+});
+
+test('non-Git workspaces show two batch controls and commit only selected child repositories', async () => {
+  const cwd = '/example/plain-directory';
+  const entries = ['area-a/tool', 'area-b/tool', 'unchecked'].map(relativePath => ({
+    root: cwd + '/' + relativePath, relativePath, name: relativePath.split('/').at(-1),
+  }));
+  const t = clientHarness({ initial: 'two', initialHide: true, branchName: 'feature', subrepositories: { [cwd]: entries },
+    commitResult: ({ cwd }) => cwd === entries[0].root
+      ? { success: true, status: 'success', hash: 'a1b2c3d', message: 'test: nested result', additions: 1, deletions: 0 }
+      : { success: false, status: 'failure', error: 'hook rejected' },
+  });
+  const panel = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
+  const buttons = dom => readVirtualDom(dom, node => node.type === 'button');
+  const assertBatchButtons = dom => assert.deepEqual(buttons(dom).map(node => node.props['aria-label']), ['Commit all repositories', 'Commit settings']);
+  const refresh = async () => { await t.settle(); t.render(panel); await t.settle(); return t.render(panel); };
+  t.render(panel);
+  const initial = await refresh();
+  assertBatchButtons(initial);
+  assert.equal(readVirtualDom(initial, node => node.type === 'section' || node.type === 'hr').length, 0);
+  assert.doesNotMatch(textOf(initial), /Not a git repository|feature|unchecked/);
+  buttons(initial)[1].props.onClick();
+  assert.equal(t.opened.at(-1), 'gitCommitSettings');
+
+  t.render(tab); await t.settle(); t.render(tab);
+  switchTab(t.render, tab, 'Repository'); await t.settle();
+  const check = () => readVirtualDom(t.render(tab), node => node.type === 'label' && textOf(node).includes('Include subrepositories'))[0].children[0];
+  assert.equal(check().props.checked, true);
+  const rows = readVirtualDom(t.render(tab), node => node.type === 'li');
+  assert.deepEqual(rows.map(row => textOf(readVirtualDom(row, node => node.type === 'code')[0])), entries.map(entry => entry.relativePath));
+  readVirtualDom(rows[2], node => node.type === 'input')[0].props.onChange({ target: { checked: false } });
+  await buttons(await refresh())[0].props.onClick();
+  const requests = t.calls.filter(call => call.method === 'commit').map(call => call.payload);
+  assert.deepEqual(requests.map(request => request.cwd), entries.slice(0, 2).map(entry => entry.root));
+  assert.ok(requests.every(request => request.workspaceCwd === cwd && request.sessionId === 'two' && request.batch === true));
+  const results = t.render(panel);
+  assertBatchButtons(results);
+  assert.match(textOf(results), /nested result/);
+  assert.match(textOf(results), /hook rejected/);
+
+  check().props.onChange({ target: { checked: false } });
+  assert.equal(await refresh(), null, 'the existing auto-hide rule applies after disabling inclusion');
+  check().props.onChange({ target: { checked: true } });
+  assertBatchButtons(await refresh());
+  t.unmount(tab); t.unmount(panel);
 });
 
 test('inclusion toggles reuse discovery, preserve main feedback, and move the only settings button', async () => {
   const cwd = '/example/repo-one';
   const children = [{ root: cwd + '/child', name: 'child', relativePath: 'child' }];
   const result = Promise.withResolvers();
-  const t = clientHarness({ subrepositories: { [cwd]: children }, commitResult: () => result.promise });
+  const t = clientHarness({ subrepositories: { [cwd]: children }, includeSubrepositories: { [cwd]: false }, commitResult: () => result.promise });
   const p = t.mount('shell.overlay'), tab = t.mount('sidebar.right.pane.tab');
   t.render(p); await t.settle(); t.render(tab); await t.settle();
   const refresh = async () => { await t.settle(); t.render(p); await t.settle(); return t.render(p); };
